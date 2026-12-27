@@ -5,18 +5,20 @@ import { admit, firstAlertToday, FRIEND_DAILY, FRIEND_MAPS_DAILY, getOwner, getP
 import { callMaps, mapsTools, type Tool } from "./maps";
 import { label, say } from "./bot";
 import { directions, ROUTE_TOOL } from "./route";
+import { LINE_TOOL } from "./lines";
 import { LOG_DAYS, type Trace } from "./log";
 import type { Env } from "./index";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const LICENCE =
-  "Bus data: contains information from LTA DataMall Bus Arrival and Bus Stops, accessed when each answer is made, available under the " +
+  "Bus data: contains information from LTA DataMall Bus Arrival, Bus Stops, Bus Services and Bus Routes, accessed when each answer is made, available under the " +
   "terms of the Singapore Open Data Licence version 1.0 (https://data.gov.sg/open-data-licence).";
 const INSTRUCTIONS =
   "Live public bus arrivals in Singapore, from LTA DataMall. For 'when is my bus' or 'do I need to rush', call next_bus with the " +
   "5-digit stop number, the service and how many minutes they walk to the stop, then say its summary. If you don't know their " +
   "stop, use find_bus_stops and check with them, since each side of the road has its own stop. Times change by the minute, so " +
-  "call again each time instead of reusing an answer. The bus tools don't cover campus or private shuttles, or the MRT. If Google Maps " +
+  "call again each time instead of reusing an answer. For where a bus goes, its first and last bus, or direct buses between two " +
+  "stops, call bus_info. The bus tools don't cover campus or private shuttles, or the MRT. If Google Maps " +
   "tools are listed, use them for places, routes and walking times: they give no live bus arrivals, and the key allows few " +
   "requests a day. For 'how do I get there', call compute_routes and tell them its steps: where to walk, which train or bus to take " +
   `and in which direction, and where to get off. ${LICENCE}`;
@@ -59,7 +61,9 @@ const BUS_TOOLS = [
     },
     annotations: READ_ONLY,
   },
+  LINE_TOOL,
 ];
+const INSIDE = [LINE_TOOL.name]; // answered by the database, which has the processor time
 
 // Only the owner sees this one, and only the owner can call it.
 const LOG_TOOL = {
@@ -134,7 +138,9 @@ async function nextBus(env: Env, ctx: ExecutionContext, args: any) {
   if (service !== undefined && !/^[0-9A-Z]{1,5}$/.test(service)) throw new ToolError("service must be a bus number, such as 36 or 14e.");
   const walk = number(args, "walk_minutes", 0, 60);
 
-  const services = await busArrivals(env, stop, service);
+  // LTA writes some with a small letter, such as 14e, and only knows them that way. So for those, look through all of the stop's buses.
+  const exact = service === undefined || /^\d+$/.test(service);
+  const services = (await busArrivals(env, stop, exact ? service : undefined)).filter((s) => exact || s.service.toUpperCase() === service);
   const checked = sgTime(Date.now());
   const data: Record<string, unknown> = { stop_code: stop, checked_at: checked, services };
 
@@ -181,6 +187,25 @@ async function routeToken(key: string, trace: Trace, args: any): Promise<string 
   } catch {
     return undefined; // the steps are still worth having
   }
+}
+
+/** The tools that are this connector's own. */
+export async function runTool(env: Env, ctx: ExecutionContext, name: string, args: any): Promise<{ text: string; data: Record<string, unknown> }> {
+  if (name === ROUTE_TOOL.name && env.GOOGLE_MAPS_API_KEY) {
+    const { text, data, mode } = await directions(env.GOOGLE_MAPS_API_KEY, env.TRACE, args);
+    if (mode === "DRIVE" && args.retrievalToken === true) data.retrievalToken = await routeToken(env.GOOGLE_MAPS_API_KEY, env.TRACE, args);
+    const token = data.retrievalToken ? `\n\nretrievalToken for search_along_route, for 10 minutes: ${data.retrievalToken}` : "";
+    return { text: text + token, data };
+  }
+  if (INSIDE.includes(name)) {
+    const { text, data, problem, made } = await env.DB.transport(name, args);
+    env.TRACE.add(made);
+    if (problem) throw new ToolError(problem);
+    return { text, data };
+  }
+  if (name === "next_bus") return nextBus(env, ctx, args);
+  if (name === "find_bus_stops") return findBusStops(env, ctx, args);
+  throw new ToolError("This connector has no such tool.");
 }
 
 /** Why the gate refused, and a word to the owner the first time a friend runs into their limit today. */
@@ -250,7 +275,7 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
     return reply({
       protocolVersion: VERSIONS.includes(wanted) ? wanted : VERSIONS[0],
       capabilities: { tools: {} },
-      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.3.0" },
+      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.4.0" },
       instructions: INSTRUCTIONS,
     });
   }
@@ -265,19 +290,13 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
   try {
     const args = message.params.arguments ?? {};
     if (isLog) return reply({ content: [{ type: "text", text: await readLog(env, args) }] });
-    if (isRoute) {
-      const { text, data, mode } = await directions(env.GOOGLE_MAPS_API_KEY!, trace, args);
-      if (mode === "DRIVE" && args.retrievalToken === true) data.retrievalToken = await routeToken(env.GOOGLE_MAPS_API_KEY!, trace, args);
-      const token = data.retrievalToken ? `\n\nretrievalToken for search_along_route, for 10 minutes: ${data.retrievalToken}` : "";
-      return reply({ content: [{ type: "text", text: text + token }], structuredContent: data });
-    }
-    if (kind === "maps") {
+    if (kind === "maps" && !isRoute) {
       const answer = await callMaps(env.GOOGLE_MAPS_API_KEY!, trace, message.id, name, args);
       // Google can answer "all is well" to HTTP and still say no inside. Its answer is long, so look for that without reading it all.
       if (/"isError"\s*:\s*true|"error"\s*:\s*\{/.test(answer)) trace.fail(`Google said: ${answer}`);
       return new Response(answer, { headers: { "content-type": "application/json" } });
     }
-    const { text, data } = await (name === "next_bus" ? nextBus : findBusStops)(env, ctx, args);
+    const { text, data } = await runTool(env, ctx, name, args);
     return reply({ content: [{ type: "text", text }], structuredContent: data });
   } catch (e) {
     if (e instanceof ToolError) {

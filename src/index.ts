@@ -88,9 +88,9 @@ function makeProvider(origin: string) {
         handleMcp(request, env, ctx, (ctx as unknown as { props: { person: number } }).props.person),
     } as Handler,
     defaultHandler: {
-      fetch(request: Request, env: Env) {
+      fetch(request: Request, env: Env, ctx: ExecutionContext) {
         const { pathname } = new URL(request.url);
-        if (pathname === "/telegram") return handleTelegram(request, env);
+        if (pathname === "/telegram") return handleTelegram(request, env, ctx);
         if (pathname === "/authorize") return authorize(request, env);
         if (pathname === "/") return messagePage("Singapore buses and maps", "This is a private connector for Claude.", 200);
         return new Response("Not found", { status: 404 });

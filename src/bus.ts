@@ -36,9 +36,9 @@ export interface Stop {
   metres?: number;
 }
 
-async function get(env: Lta, path: string): Promise<string> {
+export async function askLta(env: Lta, path: string): Promise<string> {
   const key = env.LTA_ACCOUNT_KEY;
-  if (!key) throw new ToolError("Bus times are not available yet: the LTA key has not been added to this connector.");
+  if (!key) throw new ToolError("Live transport data is not available yet: the LTA key has not been added to this connector.");
   let res: Response;
   try {
     res = await env.TRACE.fetch(`lta ${path.split("?")[0].split("/").pop()}`, BASE + path, {
@@ -47,15 +47,15 @@ async function get(env: Lta, path: string): Promise<string> {
     });
     if (res.ok) return await res.text();
   } catch {
-    throw new ToolError("LTA's bus feed did not answer in time. Try again in a moment.");
+    throw new ToolError("LTA's feed did not answer in time. Try again in a moment.");
   }
   if (res.status === 401 || res.status === 403) {
     throw new ToolError(`LTA refused the request (${res.status}). The key may be wrong, or not active yet.`);
   }
   if (res.status === 429) throw new ToolError("LTA says too many requests were made. Try again in a minute.");
-  throw new ToolError(`LTA's bus feed returned an error (${res.status}). Try again in a moment.`);
+  throw new ToolError(`LTA's feed returned an error (${res.status}). Try again in a moment.`);
 }
-const unreadable = () => new ToolError("LTA's bus feed sent an answer that could not be read.");
+export const unreadable = () => new ToolError("LTA's feed sent an answer that could not be read.");
 
 const CROWDING: Record<string, string> = { SEA: "seats available", SDA: "standing room", LSD: "nearly full" };
 const DECK: Record<string, string> = { SD: "single deck", DD: "double deck", BD: "bendy" };
@@ -77,7 +77,7 @@ function toArrival(bus: any, now: number): Arrival | null {
 }
 
 export async function busArrivals(env: Lta, stop: string, service?: string): Promise<Service[]> {
-  const text = await get(env, `/v3/BusArrival?BusStopCode=${stop}${service ? `&ServiceNo=${service}` : ""}`);
+  const text = await askLta(env, `/v3/BusArrival?BusStopCode=${stop}${service ? `&ServiceNo=${service}` : ""}`);
   let body: any;
   try {
     body = JSON.parse(text);
@@ -110,7 +110,7 @@ const SAVE_PAGE = `
 export async function loadStops(env: Lta, db: { run(s: Statement[]): Promise<Result[]> }): Promise<void> {
   // About 5,200 stops, 500 to a page. Four at a time, until a page comes back short.
   for (let first = 0, more = true; more && first < 20; first += 4) {
-    const pages = await Promise.all([0, 1, 2, 3].map((i) => get(env, `/BusStops?$skip=${(first + i) * 500}`)));
+    const pages = await Promise.all([0, 1, 2, 3].map((i) => askLta(env, `/BusStops?$skip=${(first + i) * 500}`)));
     let saved: { changes: number }[];
     try {
       saved = await db.run(pages.map((page) => [SAVE_PAGE, page]));
@@ -175,7 +175,7 @@ export async function findStops(
   return near ? found.map((s) => ({ ...s, metres: metres(q.lat!, q.lng!, s.lat, s.lng) })) : found;
 }
 
-function metres(aLat: number, aLng: number, bLat: number, bLng: number): number {
+export function metres(aLat: number, aLng: number, bLat: number, bLng: number): number {
   const rad = Math.PI / 180;
   const x = (bLng - aLng) * rad * Math.cos(((aLat + bLat) / 2) * rad);
   return Math.round(Math.hypot(x, (bLat - aLat) * rad) * 6_371_000);

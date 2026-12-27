@@ -4,6 +4,7 @@ import { DurableObject } from "cloudflare:workers";
 import { loadStops, ToolError } from "./bus";
 import { validCode } from "./db";
 import { Door, DOOR_TABLES } from "./door";
+import { LINE_TABLES, Lines } from "./lines";
 import { Log, LOG_TABLES, sgStamp, Trace, type End, type Filter, type Start } from "./log";
 
 export type Value = string | number | null;
@@ -30,12 +31,16 @@ const TABLES = `
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT, at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS sign_ins (key TEXT PRIMARY KEY, value TEXT NOT NULL, metadata TEXT, expires INTEGER);
   ${LOG_TABLES}
-  ${DOOR_TABLES}`;
+  ${DOOR_TABLES}
+  ${LINE_TABLES}`;
 
 export class Store extends DurableObject {
   private sql = this.ctx.storage.sql;
   private door = new Door((...s) => this.one(s).rows, (work) => this.ctx.storage.transactionSync(work));
   private log = new Log(this.ctx.storage, this.env as object, async (text) => this.one(await validCode(text)).rows.length > 0, (word) => this.door.isPassword(word));
+
+  private key = () => (this.env as { LTA_ACCOUNT_KEY?: string }).LTA_ACCOUNT_KEY;
+  private lines = new Lines((...s) => this.one(s).rows, (work) => this.ctx.storage.transactionSync(work), this.key);
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env as never);
@@ -44,6 +49,7 @@ export class Store extends DurableObject {
     if (!this.one(["SELECT 1 FROM pragma_table_info('people') WHERE name = 'told'"]).rows.length) {
       this.sql.exec("ALTER TABLE people ADD COLUMN told INTEGER NOT NULL DEFAULT 0");
     }
+    if (this.key()) ctx.blockConcurrencyWhile(() => this.wake());
     // Once a day at most, drop what is no longer needed.
     const now = Date.now();
     const { rows } = this.one(["SELECT at FROM meta WHERE key = 'tidied'"]);
@@ -77,6 +83,24 @@ export class Store extends DurableObject {
       return { problem: null, made: trace.made };
     } catch (e) {
       if (e instanceof ToolError) return { problem: e.message, made: trace.made };
+      throw e;
+    }
+  }
+
+  // ---- questions about transport, answered in here for the processor time
+
+  async transport(tool: string, args: any): Promise<{ text: string; data: Record<string, unknown>; problem: string | null; made: Trace["made"] }> {
+    const trace = new Trace(null);
+    try {
+      if (!this.one(["SELECT 1 FROM meta WHERE key = 'stops'"]).rows.length) {
+        const { problem, made } = await this.loadStops(this.key());
+        trace.add(made);
+        if (problem) throw new ToolError(problem);
+      }
+      if (tool !== "bus_info") throw new Error(`no tool ${tool}`);
+      return { ...this.lines.info(args), problem: null, made: trace.made };
+    } catch (e) {
+      if (e instanceof ToolError) return { text: "", data: {}, problem: e.message, made: trace.made };
       throw e;
     }
   }
@@ -139,8 +163,17 @@ export class Store extends DurableObject {
   logTidy() {
     return this.log.tidy();
   }
-  alarm() {
-    return this.logTidy();
+  /** There is one alarm for everything that happens by itself: whatever is due first sets it. */
+  private async wake() {
+    const due = Math.max(this.lines.due(), Date.now() + 500);
+    const set = await this.ctx.storage.getAlarm();
+    if (set === null || set > due) await this.ctx.storage.setAlarm(due);
+  }
+  async alarm() {
+    await this.logTidy();
+    if (!this.key()) return;
+    await this.lines.work();
+    await this.wake();
   }
 }
 

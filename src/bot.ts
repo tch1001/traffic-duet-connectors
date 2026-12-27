@@ -4,6 +4,8 @@ import {
   toggleMaps, usage, type Person, type Usage,
 } from "./db";
 import type { Entered } from "./door";
+import { ToolError } from "./bus";
+import { runTool } from "./mcp";
 import type { Env } from "./index";
 import { LOG_DAYS, sgStamp, type Entry } from "./log";
 
@@ -389,7 +391,7 @@ async function about(env: Env, me: Person) {
   if (sent && me.told !== 1) await markTold(env.DB, me.id);
 }
 
-export async function handleTelegram(request: Request, env: Env): Promise<Response> {
+export async function handleTelegram(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const given = request.headers.get("x-telegram-bot-api-secret-token") ?? "";
   if (request.method !== "POST" || !env.TELEGRAM_BOT_TOKEN || !same(given, await derive(env, "webhook"))) {
     env.TRACE.refuse("The secret was not Telegram's. setup.mjs also tries this once, to see that it is refused");
@@ -397,6 +399,11 @@ export async function handleTelegram(request: Request, env: Env): Promise<Respon
   }
   const update: any = await request.json();
   // setup.mjs asks how far things are. Only it and Telegram know the secret checked above.
+  if (update.setup && typeof update.try === "string") {
+    // check.mjs tries the tools on the real feeds. They only read, and say nothing about people.
+    env.TRACE.begin("sign-in", `check.mjs tries ${update.try}`);
+    return Response.json(await runTool(env, ctx, update.try, update.args ?? {}).then(({ text }) => ({ text }), (e) => (env.TRACE.fail(e instanceof Error ? e.message : e), { problem: e instanceof ToolError ? e.message : "It broke. /problems shows why." })));
+  }
   if (update.setup) {
     env.TRACE.begin("sign-in", "setup.mjs checks the bot address");
     return Response.json({ owner: !!(await getOwner(env.DB)), keys: { lta: !!env.LTA_ACCOUNT_KEY, maps: !!env.GOOGLE_MAPS_API_KEY } });

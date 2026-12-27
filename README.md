@@ -35,6 +35,12 @@ can look it up later, you included. If someone lost theirs or you doubt a sign-i
 
 Friends have `/code`, `/usage` and `/leave`, which ends their access and deletes their data.
 
+## Bus routes, first and last buses
+
+`bus_info` answers "when is the last 36 from Orchard?", "which bus goes from here to Bayfront?" and "which stops does it call at?",
+from LTA's timetable (`src/lines.ts`). That table has about 27,000 rows, so the database loads it by itself once a week, a few pages at
+a time, and keeps the old one if that fails. Times after midnight count as the evening before. Public holidays are not in LTA's data.
+
 ## Finding the way
 
 Ask Claude something like "how do I get from Bayfront MRT to the Singapore Zoo tomorrow at 9?". `compute_routes` answers with
@@ -81,4 +87,5 @@ arguments (so what was searched for), outcome, error, duration, and the status c
 - LTA allows 10 million calls a day. The key must stay secret, and the data needs a credit line, which the bot shows.
 - Campus shuttles and the MRT have no live times here.
 
+`node check.mjs` tries every tool of the connector that is online on the real feeds, and says which ones answer.
 `npm install` and `npm test` run the tests on made-up data, in Cloudflare's own runtime.

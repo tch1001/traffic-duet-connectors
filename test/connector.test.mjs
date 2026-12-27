@@ -32,7 +32,29 @@ const bus = (min, over = {}) => ({
 const none = { OriginCode: "", DestinationCode: "", EstimatedArrival: "", Monitored: 0, Latitude: "", Longitude: "", VisitNumber: "", Load: "", Feature: "", Type: "" };
 const STOPS = 5203; // about as many as Singapore has
 
+// Bus 36 goes from stop 10009 by Orchard to Bayfront and back, 14e only on weekdays, and the rest fill eleven pages.
+const times = (first, last) => ({ WD_FirstBus: first, WD_LastBus: last, SAT_FirstBus: "0600", SAT_LastBus: "2400", SUN_FirstBus: "-", SUN_LastBus: "-" });
+const ROUTES = [
+  ...[["10009", 0], ["09048", 2.5], ["03509", 6.1]].map(([BusStopCode, Distance], i) => ({ ServiceNo: "36", Direction: 1, StopSequence: i + 1, BusStopCode, Distance, ...times("0530", "0015") })),
+  ...[["03509", 0], ["50003", 3], ["10009", 6]].map(([BusStopCode, Distance], i) => ({ ServiceNo: "36", Direction: 2, StopSequence: i + 1, BusStopCode, Distance, ...times("0545", "2350") })),
+  ...[["50000", 0], ["50001", 1], ["50000", 2]].map(([BusStopCode, Distance], i) => ({ ServiceNo: "14e", Direction: 1, StopSequence: i + 1, BusStopCode, Distance, ...times("0700", "0900") })),
+  ...Array.from({ length: 5300 }, (_, i) => ({ ServiceNo: String(1000 + Math.floor(i / 100)), Direction: 1, StopSequence: (i % 100) + 1, BusStopCode: String(50000 + i % 5000), Distance: i % 100, ...times("0600", "2300") })),
+];
+const SERVICES = [
+  { ServiceNo: "36", Direction: 1, Operator: "GAS", Category: "TRUNK", AM_Peak_Freq: "08-08", AM_Offpeak_Freq: "08-11", PM_Peak_Freq: "-", PM_Offpeak_Freq: "", LoopDesc: "" },
+  { ServiceNo: "14e", Direction: 1, Operator: "SBST", Category: "EXPRESS", AM_Peak_Freq: "15", LoopDesc: "Sample Loop" },
+];
+const tables = []; // what the connector loads by itself
+let tableMode = "ok";
+
 function fakeLta(url, request) {
+  const table = { "/ltaodataservice/BusRoutes": ROUTES, "/ltaodataservice/BusServices": SERVICES }[url.pathname];
+  if (table) {
+    tables.push(url.pathname + url.search);
+    if (tableMode === "down") return new MfResponse("oops", { status: 500 });
+    const from = Number(url.searchParams.get("$skip"));
+    return MfResponse.json({ value: table.slice(from, from + 500) });
+  }
   lta.push({ url: url.pathname + url.search, key: request.headers.get("AccountKey") });
   if (ltaMode === "badkey") return new MfResponse("<html>Unauthorized</html>", { status: 401 });
   if (ltaMode === "down") return new MfResponse("oops", { status: 500 });
@@ -408,15 +430,15 @@ test("bus times, advice and stop search", async () => {
 
 test("friends have Google Maps from the start, until the owner turns it off", async () => {
   const names = async (c) => (await c.listTools()).tools.map((t) => t.name);
-  assert.deepEqual(await names(owner), ["next_bus", "find_bus_stops", "compute_routes", "search_places", "search_along_route", "connector_logs"]);
-  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "compute_routes", "search_places", "search_along_route"]);
+  assert.deepEqual(await names(owner), ["next_bus", "find_bus_stops", "bus_info", "compute_routes", "search_places", "search_along_route", "connector_logs"]);
+  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "bus_info", "compute_routes", "search_places", "search_along_route"]);
   const args = { origin: { address: "Secret Place" }, destination: { address: "Bayfront" } };
   assert.match((await call(owner, "compute_routes", args)).content[0].text, /by public transport/);
   assert.match((await call(owner, "search_places", { q: "x" })).content[0].text, /sample places/);
   assert.deepEqual(google.at(-1).body.params, { name: "search_places", arguments: { q: "x" } });
   assert.equal(google.at(-1).key, KEYS.GOOGLE_MAPS_API_KEY);
   await taps(OWNER, "maps:200"); // off
-  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops"]);
+  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "bus_info"]);
   const n = google.length;
   assert.match((await call(priya, "compute_routes", args)).content[0].text, /not turned on for you/);
   await assert.rejects(call(owner, "made_up_tool", {}), /no such tool/);
@@ -458,7 +480,7 @@ test("every request is in the log: who, what, how it went and whom it asked", as
   ltaMode = "ok";
   const down = await latest({ person: 200, bad: true });
   assert.deepEqual([down.outcome, down.upstream.replace(/\d+ ms/, "x")], ["error", "lta BusArrival 500 (x)"]);
-  assert.match(down.error, /bus feed returned an error \(500\)/);
+  assert.match(down.error, /feed returned an error \(500\)/);
 
   await call(priya, "next_bus", { stop_code: "nope" });
   assert.match((await latest({ person: 200 })).error, /5-digit/);
@@ -505,6 +527,35 @@ test("no key, token, code or owner link gets into the log, wherever it is typed"
   for (const secret of secrets) assert.ok(!everything.includes(secret.toLowerCase()), secret);
   assert.ok(everything.includes("my code is [hidden]"));
   assert.equal((await latest({ person: 200, action: "/start" })).args, "[hidden]");
+});
+
+test("bus routes load by themselves in the background, and answer where a bus goes and when it last runs", async () => {
+  const ask = async (args) => (await call(owner, "bus_info", args)).content[0].text;
+  for (let i = 0; i < 60 && /still being loaded/.test(await ask({ service: "36" })); i++) await new Promise((r) => setTimeout(r, 250));
+  assert.deepEqual([tables.filter((t) => t.includes("Routes")).length, tables.filter((t) => t.includes("Services")).length], [15, 1], "in fives until a short page, not again");
+  const all = await ask({ service: "36" });
+  assert.match(all, /^Bus 36, .* to Bayfront Stn - Sands: 3 stops, 6\.1 km\. Every 8 min \(6:30-8:30\), 8-11 min \(8:31-16:59\)\.\nFirst to last bus at .* \(10009\): weekdays 05:30 to 00:15, Saturdays 06:00 to 00:00, Sundays none\. /);
+  assert.match(all, /\n\nBus 36, Bayfront Stn - Sands to /);
+  assert.match(await ask({ service: "36", stop_code: "03509" }), /its last stop: this way it only drops people off[\s\S]*weekdays 05:45 to 23:50/);
+  assert.match(await ask({ service: "36", stop_code: "50001" }), /does not stop at Blk 1 \(50001\)/);
+  assert.match(await ask({ service: "14E" }), /^Bus 14e, Blk 0, round by Sample Loop and back/);
+  assert.match(await ask({ stop_code: "50000" }), /^Buses at Blk 0 \(50000, Sample Rd\) to[\s\S]*\n14e towards Sample Loop: /);
+  const direct = await call(owner, "bus_info", { from_stop: "09048", to_stop: "03509" });
+  assert.match(direct.content[0].text, /\n36: board at Aft Orchard Fire Stn \(09048\), get off at Bayfront Stn - Sands \(03509\), 1 stop, 3\.6 km\. To/);
+  assert.equal(direct.structuredContent.buses[0].km, 3.6);
+  assert.match(await ask({ from_stop: "03509", to_stop: "09048" }), /No direct bus/, "the other way it does not stop there");
+  assert.match(await ask({ service: "36", list_stops: true }), /\n2\. 09048 Aft Orchard Fire Stn/);
+  for (const [args, says] of [[{}, /Give a service/], [{ from_stop: "09048" }, /both from_stop/], [{ stop_code: "9" }, /5-digit/], [{ service: "1&2" }, /must be a bus number/], [{ service: "999" }, /no bus 999/], [{ stop_code: "00001" }, /no stop numbered/]]) assert.match(await ask(args), says);
+  assert.equal((await latest({ person: 100, action: "bus_info" })).outcome, "error");
+  assert.equal((await latest({ person: 100, action: "bus_info" })).kind, "tool");
+});
+
+test("the self-check runs a tool only for someone with the bot's secret", async () => {
+  const good = await (await hook({ setup: true, try: "find_bus_stops", args: { text: "Bayfront" } })).json();
+  assert.match(good.text, /03509/);
+  assert.match((await (await hook({ setup: true, try: "bus_info", args: {} })).json()).problem, /Give a service/);
+  for (const name of ["connector_logs", "search_places", "nothing"]) assert.match((await (await hook({ setup: true, try: name })).json()).problem, /no such tool/);
+  assert.equal((await hook({ setup: true, try: "find_bus_stops", args: { text: "Bayfront" } }, "wrong")).status, 404);
 });
 
 test("directions give every step, by public transport, on foot and by car", async () => {

@@ -1,0 +1,14 @@
+{
+  "name": "sg-connector",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "workers_dev": true,
+  "preview_urls": false,
+  // The database lives inside the Worker, so the Workers permission is all a deploy needs.
+  "durable_objects": { "bindings": [{ "name": "STORE", "class_name": "Store" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Store"] }],
+  // At most 20 tries a minute on the connect page from one address, or in the bot from one person.
+  "ratelimits": [{ "name": "SIGN_IN_LIMIT", "namespace_id": "7183", "simple": { "limit": 20, "period": 60 } }],
+  "observability": { "enabled": false }
+}

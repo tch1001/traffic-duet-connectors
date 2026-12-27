@@ -6,8 +6,10 @@ import {
 import type { Entered } from "./door";
 import { ToolError } from "./bus";
 import { runTool } from "./mcp";
+import { abilities } from "./abilities";
 import type { Env } from "./index";
 import { LOG_DAYS, sgStamp, type Entry } from "./log";
+import { ago } from "./whereabouts";
 
 type Buttons = { text: string; callback_data?: string; url?: string }[][];
 
@@ -49,7 +51,10 @@ const clean = (s: unknown) =>
 export const label = (p: Person) => `${p.name}${p.handle ? ` (@${p.handle})` : " (no handle)"}`;
 const when = (ms: number) =>
   new Date(ms).toLocaleString("en-SG", { timeZone: "Asia/Singapore", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
-const TOOL_NAMES: Record<string, string> = { next_bus: "bus times", find_bus_stops: "stop searches" };
+const TOOL_NAMES: Record<string, string> = {
+  next_bus: "bus times", find_bus_stops: "stop searches", bus_info: "bus routes", train_status: "trains", nearby_transport: "parking, taxis and roads",
+  my_location: "own location", stop_live_location: "ending the location",
+};
 const total = (rows: Usage[]) => rows.reduce((t, r) => ({ day: t.day + r.day, week: t.week + r.week }), { day: 0, week: 0 });
 
 function usageLines(rows: Usage[]) {
@@ -133,7 +138,9 @@ async function signOut(env: Env, id: number) {
 const recorded = (boss: string) =>
   `What ${boss} can see: your Telegram name, handle and ID, what you write to this bot, and everything you ask through this connector: ` +
   `when, with which tool, and what you searched for, such as bus stops, places and routes. ${boss} may read it with an AI assistant to find ` +
-  `problems. Those details are deleted after ${LOG_DAYS} days, and the count of what you used after 90. Send /leave to end your access and delete all of it at once.`;
+  `problems. Those details are deleted after ${LOG_DAYS} days, and the count of what you used after 90. ` +
+  `If you share your location with this bot, only your own Claude can read it: ${boss} doesn't see it here or in the log. Only the newest point is kept, and it is deleted ` +
+  `when the sharing ends, or an hour after you sent it once. Places your Claude then searches for by name are recorded like any other search. Send /leave to end your access and delete all of it at once.`;
 
 /** For those let in before requests were recorded. What they ask is only kept once this has reached them. */
 export async function tellAboutLog(env: Env, id: number) {
@@ -142,6 +149,63 @@ export async function tellAboutLog(env: Env, id: number) {
   const sent = await say(env, id, `A change to this connector: what you search for is now recorded, which it was not before.\n\n${recorded(boss)}`);
   await markTold(env.DB, id, sent ? 1 : 0); // not reached: try again at their next request
 }
+
+// ---- where someone is
+
+export const STOPPED = {
+  none: "There was no shared location.",
+  cleared: "The location you sent is forgotten.",
+  stopped: "Your live location has ended. I deleted its message in this bot's chat, which makes the Telegram app on your phone stop sending, as soon as it is online. The bot has forgotten where you were.",
+  forgotten:
+    "The bot has forgotten where you were and ignores your live location from now on. But Telegram did not let it delete the message, so your phone may still be sending: " +
+    "open the chat with the bot on your phone and tap Stop Sharing.",
+};
+/** Forget where they are, and end a live location by deleting its message: bots have no other way to stop someone's phone. */
+export async function stopSharing(env: Env, id: number): Promise<keyof typeof STOPPED> {
+  const { message, had } = await env.DB.stopSharing(id); // first, so that it holds even if Telegram doesn't answer
+  if (message === null) return had ? "cleared" : "none";
+  return (await tg(env, "deleteMessage", { chat_id: id, message_id: message })) ? "stopped" : "forgotten";
+}
+const FORGET = (live: boolean): Buttons => [[{ text: live ? "Stop and forget" : "Forget it", callback_data: "here:stop" }]];
+
+function shared(message: any, edit: boolean) {
+  const { latitude, longitude, live_period, horizontal_accuracy, heading } = message.location;
+  return {
+    message: message.message_id, edit, sent: message.date * 1000, at: (message.edit_date ?? message.date) * 1000,
+    lat: latitude, lng: longitude, period: live_period, accuracy: horizontal_accuracy, heading,
+  };
+}
+async function onLocation(env: Env, message: any, me: Person) {
+  const live = message.location.live_period !== undefined;
+  env.TRACE.begin("message", live ? "started a live location" : "sent a location", { person: me.id }); // never where
+  if (me.status !== "in") return about(env, me);
+  if (message.forward_origin) return void (await say(env, me.id, "That location was forwarded, so I didn't take it as yours."));
+  if (!(await env.DB.share(me.id, shared(message, false)))) return void (await say(env, me.id, "That live location has already ended. Share a new one."));
+  await say(
+    env, me.id,
+    `${live
+      ? "Your Claude can now see where you are, and follow you as you walk. Try: \"Where am I, and which bus stop is closest?\""
+      : "Your Claude can use this as your location for an hour. To be followed as you walk, choose Share My Live Location instead."}\n\n` +
+      `Only your own Claude can read it. Only the newest point is kept, and it is deleted ${live ? "when you stop sharing" : "after that hour"}. ` +
+      "If you ask for a route or a place from here, Google gets the position too.",
+    FORGET(live),
+  );
+}
+async function locationCard(env: Env, me: Person) {
+  const { here } = await env.DB.whereIs(me.id);
+  if (here) {
+    const until = here.until === null ? "until you turn it off" : `until ${sgStamp(here.until).slice(11, 16)}`;
+    await say(env, me.id, `${here.live ? `You are sharing your live location ${until}` : `Your Claude can use the location you sent ${until}`}. The newest point is from ${ago(here.at)}.`, FORGET(here.live));
+  }
+  await tg(env, "sendMessage", {
+    chat_id: me.id,
+    text:
+      "To let your Claude follow you as you walk: on your phone, tap the paperclip in this chat, then Location, then Share My Live Location, and choose for how long. " +
+      "Telegram needs to be allowed to use your location all the time for it to go on while the phone is locked.\n\nFor once only, tap the button below.",
+    reply_markup: { keyboard: [[{ text: "Send my current location", request_location: true }]], resize_keyboard: true, one_time_keyboard: true },
+  });
+}
+const canAsk = (env: Env, me: Person) => `What you can ask your Claude:\n\n${abilities(!!me.maps && !!env.GOOGLE_MAPS_API_KEY, false)}`;
 
 async function onButton(env: Env, origin: string, query: any, me: Person) {
   const data = String(query.data ?? "").slice(0, 64);
@@ -154,6 +218,12 @@ async function onButton(env: Env, origin: string, query: any, me: Person) {
     // These buttons hang under older texts, from before there was a password.
     await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
     return about(env, me);
+  }
+
+  if (action === "here") {
+    const how = await stopSharing(env, me.id);
+    await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
+    return void (await say(env, me.id, STOPPED[how]));
   }
 
   // Everything below is the owner's alone.
@@ -177,6 +247,7 @@ async function onButton(env: Env, origin: string, query: any, me: Person) {
     }
   } else if (person && action === "out") {
     const asked = person.status === "asked";
+    if (!person.owner) await stopSharing(env, id);
     if (await setStatus(env.DB, id, "out")) {
       await signOut(env, id); // the database already refuses them
       await say(env, id, asked ? "Your request for access was not accepted." : "Your access has ended.");
@@ -205,7 +276,7 @@ async function onButton(env: Env, origin: string, query: any, me: Person) {
   }
 }
 
-const PUBLIC = new Set(["start", "code", "usage", "leave", "help", "password"]);
+const PUBLIC = new Set(["start", "code", "usage", "leave", "help", "password", "location"]);
 const OWNER_COMMANDS: [string, string][] = [
   ["people", "Who has access: usage, codes, sign-ins"],
   ["usage", "What everyone used"],
@@ -214,6 +285,8 @@ const OWNER_COMMANDS: [string, string][] = [
   ["password", "Set, change or turn off the password for friends"],
   ["invite", "The link that lets a friend straight in"],
   ["code", "Connect your own Claude"],
+  ["location", "Share where you are with your Claude, or stop"],
+  ["help", "All of this, and what you can ask Claude"],
   ["tell", "ID message: write to someone through the bot"],
 ];
 /** Telegram's own menu: the owner's, which only they see, and everyone else's. */
@@ -221,7 +294,7 @@ async function menus(env: Env, me: Person) {
   const list = (commands: [string, string][]) => commands.map(([command, description]) => ({ command, description }));
   await tg(env, "setMyCommands", { commands: list(OWNER_COMMANDS), scope: { type: "chat", chat_id: me.id } });
   await tg(env, "setMyCommands", {
-    commands: list([["start", "What this is, and getting in"], ["code", "Connect Claude"], ["usage", "What you used"], ["leave", "End your access and delete your data"]]),
+    commands: list([["start", "What this is, and getting in"], ["code", "Connect Claude"], ["location", "Share where you are with your Claude, or stop"], ["help", "What you can ask Claude"], ["usage", "What you used"], ["leave", "End your access and delete your data"]]),
   });
 }
 /** What the owner can do. */
@@ -330,6 +403,11 @@ async function onMessage(env: Env, origin: string, text: string, me: Person, mes
     return menus(env, me);
   }
   if (command === "code" && me.status === "in") return sendCode(env, origin, me.id, "To connect Claude:");
+  if (command === "location" && me.status === "in") {
+    await locationCard(env, me);
+    return me.owner ? menus(env, me) : undefined;
+  }
+  if (command === "help" && me.status === "in" && !me.owner) return void (await say(env, me.id, `${canAsk(env, me)}\n\n/location: share where you are, or stop\n/code: connect Claude\n/usage: what you used\n/leave: end your access and delete your data`));
   if (me.owner) {
     if (command === "people") {
       const people = await listPeople(env.DB);
@@ -354,12 +432,18 @@ async function onMessage(env: Env, origin: string, text: string, me: Person, mes
       const sent = person && (await say(env, person.id, `${me.name} says: ${words}`));
       await say(env, me.id, sent ? `Sent to ${label(person)}.` : "Not sent. Use /tell ID message, with an ID from /people. They may have blocked the bot.");
     } else if (command === "log" || command === "problems") await sendLog(env, me.id, 0, command === "problems");
-    else await ownerHelp(env, me);
+    else {
+      await ownerHelp(env, me);
+      if (command === "help") await say(env, me.id, canAsk(env, me));
+    }
     return;
   }
   if (command === "usage" && me.status === "in") return void (await say(env, me.id, `${usageLines(await usage(env.DB, me.id))}\n\nYour limit is ${FRIEND_DAILY} requests a day.`));
   if (command === "leave") {
-    if (me.status === "in") await signOut(env, me.id);
+    if (me.status === "in") {
+      await stopSharing(env, me.id);
+      await signOut(env, me.id);
+    }
     await env.TRACE.noted(); // so that this request goes as well
     await forget(env.DB, me.id);
     if (me.status === "out") return void (await say(env, me.id, "Your name, your usage and what was recorded of your requests have been deleted here. Only your Telegram ID is kept, because you were removed."));
@@ -378,11 +462,11 @@ async function about(env: Env, me: Person) {
   const owner = await getOwner(env.DB);
   if (!owner) return void (await say(env, me.id, "This bot has no owner yet. If it's yours, open the owner link that the setup script made on your computer, and press Start."));
   const text =
-    `This connects Claude to live Singapore bus times and Google Maps.\n\n${recorded(owner.name)}\n\n` +
+    `This connects Claude to live Singapore buses, trains and roads, and to Google Maps.\n\n${recorded(owner.name)}\n\n` +
     `Bus data is from LTA DataMall, under the Singapore Open Data Licence: https://data.gov.sg/open-data-licence`;
   const { password, link } = await env.DB.doorState();
   const door =
-    me.status === "in" ? "/code: connect Claude\n/usage: what you used"
+    me.status === "in" ? "/help: what you can ask\n/code: connect Claude\n/location: share where you are\n/usage: what you used"
     : me.status === "out" ? "You can't join this bot."
     : password ? `To get in, type the password that ${owner.name} gave you.`
     : link ? `To get in, open the invite link that ${owner.name} gave you.`
@@ -408,6 +492,13 @@ export async function handleTelegram(request: Request, env: Env, ctx: ExecutionC
     env.TRACE.begin("sign-in", "setup.mjs checks the bot address");
     return Response.json({ owner: !!(await getOwner(env.DB)), keys: { lta: !!env.LTA_ACCOUNT_KEY, maps: !!env.GOOGLE_MAPS_API_KEY } });
   }
+  // A live location sends an edit each time the phone moves. That is a lot, so it takes the short way, and the log has nothing of it.
+  if (update.edited_message) {
+    const { from, chat, location } = update.edited_message;
+    if (location && from && chat?.type === "private") await env.DB.share(from.id, shared(update.edited_message, true));
+    env.TRACE.silent = true;
+    return new Response();
+  }
   const from = update.callback_query?.from ?? update.message?.from;
   const chat = update.callback_query?.message?.chat ?? update.message?.chat;
   // Private chats only, so nothing about people is ever posted to a group.
@@ -424,6 +515,7 @@ export async function handleTelegram(request: Request, env: Env, ctx: ExecutionC
   const origin = new URL(request.url).origin;
   if (update.callback_query) await onButton(env, origin, update.callback_query, me);
   else if (typeof update.message.text === "string") await onMessage(env, origin, update.message.text, me, update.message.message_id);
+  else if (update.message.location) await onLocation(env, update.message, me);
   else env.TRACE.begin("message", "not text, so not answered", { person: me.id });
   return new Response();
 }

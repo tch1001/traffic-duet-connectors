@@ -3,6 +3,7 @@ import { metres, ToolError } from "./bus";
 import type { Feeds } from "./feeds";
 import type { Trace } from "./log";
 import { stationPlace } from "./trains";
+import { NEAR_ME } from "./whereabouts";
 
 const KINDS = ["car_parks", "taxis", "taxi_stands", "bicycle_parking", "road_incidents", "floods"] as const;
 type Kind = (typeof KINDS)[number];
@@ -14,7 +15,7 @@ export const NEARBY_TOOL = {
   title: "Car parks, taxis, bicycles, incidents and floods nearby",
   description:
     "What is near a place in Singapore right now, from LTA: free car park lots, taxis for hire, taxi stands, bicycle parking, road " +
-    "incidents and flood alerts. Ask only for the kinds that are needed. Say where with a station, a bus stop number, or latitude and " +
+    "incidents and flood alerts. Ask only for the kinds that are needed. Say where with a station, a bus stop number, near_me, or latitude and " +
     "longitude: compute_routes gives the positions of both ends of a way. Road incidents and floods can also be asked for all of " +
     "Singapore, without a place. For bus stops nearby use find_bus_stops.",
   inputSchema: {
@@ -23,6 +24,7 @@ export const NEARBY_TOOL = {
       kinds: { type: "array", minItems: 1, items: { type: "string", enum: [...KINDS] } },
       station: { type: "string", maxLength: 60, description: "A train station's name or code, e.g. Bayfront" },
       stop_code: { type: "string", pattern: "^[0-9]{5}$" },
+      near_me: NEAR_ME,
       latitude: { type: "number", minimum: 1.1, maximum: 1.5 },
       longitude: { type: "number", minimum: 103.5, maximum: 104.2 },
       within_metres: { type: "integer", minimum: 100, maximum: 5000, description: "Default 600, and 3000 for road incidents and floods" },
@@ -59,10 +61,10 @@ export async function nearby(feeds: Feeds, trace: Trace, args: any, stop: (code:
   } else if (args.latitude !== undefined || args.longitude !== undefined) {
     const [lat, lng] = [num(args.latitude), num(args.longitude)];
     if (!(lat >= 1.1 && lat <= 1.5 && lng >= 103.5 && lng <= 104.2)) throw new ToolError("latitude and longitude must both be given, and be in Singapore.");
-    spot = { lat, lng, name: "that position" };
+    spot = { lat, lng, name: args.mine ? "your location" : "that position" };
   }
   const anywhere: Kind[] = ["road_incidents", "floods"];
-  if (!spot && kinds.some((k) => !anywhere.includes(k))) throw new ToolError("Say where: a station, a stop_code, or latitude and longitude.");
+  if (!spot && kinds.some((k) => !anywhere.includes(k))) throw new ToolError("Say where: a station, a stop_code, near_me, or latitude and longitude.");
 
   const data: Record<string, unknown> = { near: spot };
   /** Rows with their distance, the nearest first, up to how far was asked. */

@@ -129,6 +129,7 @@ const STEPS: Record<string, string> = {
 /** Finish the log entry once the answer is on its way. Nothing in here may reach the person who asked. */
 async function writeDown(env: Env, pathname: string, signedIn: boolean, form: Promise<string> | null, answer: Response | null, status: number) {
   const trace = env.TRACE;
+  if (trace.silent) return;
   if (!trace.begun) {
     // Anyone on the internet can cause these, so only so many are kept.
     if (status >= 400 && !(await env.SIGN_IN_LIMIT.limit({ key: "log" })).success) return;

@@ -86,11 +86,13 @@ if (token) {
   if ((await knock("wrong")).status !== 404) stop("The connector answered someone without the right secret. Do not use it.");
   const state = await answer.json();
 
-  await telegram("setWebhook", { url: `${url}/telegram`, secret_token: derive("webhook"), allowed_updates: ["message", "callback_query"] });
+  await telegram("setWebhook", { url: `${url}/telegram`, secret_token: derive("webhook"), allowed_updates: ["message", "edited_message", "callback_query"] });
   await telegram("setMyCommands", {
     commands: [
       { command: "start", description: "What this is, and getting in" },
       { command: "code", description: "Connect Claude" },
+      { command: "location", description: "Share where you are with your Claude, or stop" },
+      { command: "help", description: "What you can ask Claude" },
       { command: "usage", description: "What was used" },
       { command: "leave", description: "End your access and delete your data" },
     ],

@@ -3,27 +3,28 @@ import { advise } from "./advice";
 import { busArrivals, findStops, getStop, sgTime, ToolError, type Service } from "./bus";
 import { admit, firstAlertToday, FRIEND_DAILY, FRIEND_MAPS_DAILY, getOwner, getPerson, type Kind } from "./db";
 import { callMaps, mapsTools, type Tool } from "./maps";
-import { label, say } from "./bot";
+import { abilities } from "./abilities";
+import { label, say, stopSharing, STOPPED } from "./bot";
 import { directions, ROUTE_TOOL } from "./route";
 import { LINE_TOOL } from "./lines";
 import { TRAIN_TOOL } from "./trains";
 import { NEARBY_TOOL } from "./nearby";
 import { LOG_DAYS, type Trace } from "./log";
+import { age, type Here, HOW_TO_SHARE, NEAR_ME, STOP_TOOL, WHERE_TOOL } from "./whereabouts";
 import type { Env } from "./index";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const LICENCE =
   "Bus data: contains information from LTA DataMall Bus Arrival, Bus Stops, Bus Services, Bus Routes, Train Service Alerts, Station Crowd Density, Facilities Maintenance, GTFS Schedule (Train), Carpark Availability, Taxi Availability, Taxi Stands, Bicycle Parking, Traffic Incidents and Flood Alerts, accessed when each answer is made, available under the " +
   "terms of the Singapore Open Data Licence version 1.0 (https://data.gov.sg/open-data-licence).";
-const INSTRUCTIONS =
-  "Getting around Singapore: live buses, routes, trains, parking and traffic, from LTA DataMall. For 'when is my bus' or 'do I need to rush', call next_bus with the " +
-  "5-digit stop number, the service and how many minutes they walk to the stop, then say its summary. If you don't know their " +
-  "stop, use find_bus_stops and check with them, since each side of the road has its own stop. Times change by the minute, so " +
-  "call again each time instead of reusing an answer. For where a bus goes, its first and last bus, or direct buses between two " +
-  "stops, call bus_info. The bus tools don't cover campus or private shuttles. For train disruptions, crowded stations and lifts, call train_status. For car parks, taxis, bicycle parking, road incidents and floods, call nearby_transport. If Google Maps " +
-  "tools are listed, use them for places, routes and walking times: they give no live bus arrivals, and the key allows few " +
-  "requests a day. For 'how do I get there', call compute_routes and tell them its steps: where to walk, which train or bus to take " +
-  `and in which direction, and where to get off. ${LICENCE}`;
+const instructions = (maps: boolean) =>
+  "Getting around Singapore, live, from LTA DataMall and Google Maps. If they ask what this connector can do, tell them all of this in plain " +
+  `words, with examples:\n${abilities(maps, true)}\n\n` +
+  "How to use it: every answer is about this minute, so call again each time. Each side of a road has its own bus stop: check with them which " +
+  "one. " + (maps ? "For 'how do I get there' call compute_routes and tell them its steps; Google's own tools have few requests a day and no live buses. " : "") +
+  "For 'here', 'near me' or 'from where I am', use near_me or myLocation, and say how old the location is if it is over a few minutes. " +
+  `To follow someone as they walk, call my_location again at each question: you are not told by yourself when they move. ${HOW_TO_SHARE} ` +
+  `/help in the bot shows people what they can ask. No campus or private shuttles, and no live train times. ${LICENCE}`;
 
 const READ_ONLY = { readOnlyHint: true, openWorldHint: true };
 const BUS_TOOLS = [
@@ -49,7 +50,7 @@ const BUS_TOOLS = [
     name: "find_bus_stops",
     title: "Find bus stops",
     description:
-      "Find Singapore bus stops and their 5-digit numbers by name or road, by position, or both. Give a position to get the " +
+      "Find Singapore bus stops and their 5-digit numbers by name or road, by position, or both. Give a position, or near_me, to get the " +
       "nearest stops with straight-line distances.",
     inputSchema: {
       type: "object",
@@ -57,6 +58,7 @@ const BUS_TOOLS = [
         text: { type: "string", minLength: 2, maxLength: 80, description: "Stop name, landmark or road, e.g. Bayfront" },
         latitude: { type: "number", minimum: 1.1, maximum: 1.5 },
         longitude: { type: "number", minimum: 103.5, maximum: 104.2 },
+        near_me: NEAR_ME,
         limit: { type: "integer", minimum: 1, maximum: 20, default: 6 },
       },
       additionalProperties: false,
@@ -66,6 +68,8 @@ const BUS_TOOLS = [
   LINE_TOOL,
   TRAIN_TOOL,
   NEARBY_TOOL,
+  WHERE_TOOL,
+  STOP_TOOL,
 ];
 const INSIDE = [LINE_TOOL.name, TRAIN_TOOL.name, NEARBY_TOOL.name]; // answered by the database, which has the processor time
 
@@ -174,7 +178,7 @@ async function findBusStops(env: Env, ctx: ExecutionContext, args: any) {
   const text = args.text === undefined ? undefined : String(args.text).trim().slice(0, 80);
   const lat = number(args, "latitude", 1.1, 1.5);
   const lng = number(args, "longitude", 103.5, 104.2);
-  if (!text && (lat === undefined || lng === undefined)) throw new ToolError("Give a name to search for, or both latitude and longitude.");
+  if (!text && (lat === undefined || lng === undefined)) throw new ToolError("Give a name to search for, near_me, or both latitude and longitude.");
   const limit = Math.floor(number(args, "limit", 1, 20) ?? 6);
   const stops = await findStops(env, env.DB, ctx, { text, lat, lng, limit });
   const lines = stops.map((s) => `${s.code}: ${s.name}, ${s.road}${s.metres === undefined ? "" : ` (${s.metres} m in a straight line)`}`);
@@ -187,14 +191,45 @@ const alongRoute = (tool: Tool): Tool =>
 async function routeToken(key: string, trace: Trace, args: any): Promise<string | undefined> {
   const { retrievalToken: _, ...theirs } = args;
   try {
-    return JSON.parse(await callMaps(key, trace, 1, ROUTE_TOOL.name, theirs)).result?.structuredContent?.routes?.[0]?.retrievalToken;
+    return JSON.parse(await callMaps(key, trace, 1, ROUTE_TOOL.name, JSON.parse(JSON.stringify(theirs, (k, v) => (k === "mine" ? undefined : v))))).result?.structuredContent?.routes?.[0]?.retrievalToken;
   } catch {
     return undefined; // the steps are still worth having
   }
 }
 
-/** The tools that are this connector's own. */
-export async function runTool(env: Env, ctx: ExecutionContext, name: string, args: any): Promise<{ text: string; data: Record<string, unknown> }> {
+/** Put where they are into what was asked. The log only ever has "near_me" or "myLocation". */
+async function fromHere(env: Env, person: number | null, name: string, args: any): Promise<{ args: any; here: Here | null }> {
+  const ends = ["origin", "destination"].filter((end) => name === ROUTE_TOOL.name && (args[end]?.myLocation === true || args[end]?.my_location === true));
+  if (args.near_me !== true && !ends.length) return { args, here: null };
+  const here = person === null ? null : (await env.DB.whereIs(person)).here;
+  if (!here) throw new ToolError(`They share no location now, so ask them where they are, or tell them how to share it. ${HOW_TO_SHARE}`);
+  const { latitude, longitude } = here;
+  const { near_me: _, ...rest } = args;
+  if (!ends.length) return { args: { ...rest, latitude, longitude, mine: true, station: undefined, stop_code: undefined }, here };
+  return { args: { ...args, ...Object.fromEntries(ends.map((end) => [end, { latLng: { latitude, longitude }, mine: true }])) }, here };
+}
+
+async function whereAmI(env: Env, person: number | null) {
+  const { told, ignored, made } = person === null ? { told: null, ignored: false, made: [] } : await env.DB.whereAmI(person);
+  env.TRACE.add(made);
+  if (told) return told;
+  const still = ignored ? " They ended a live location from Claude, but their phone still sends it. It is ignored here, and they can end it in the chat on the phone." : "";
+  return { text: `They share no location now.${still} ${HOW_TO_SHARE}`, data: { sharing: false } };
+}
+
+/** The tools that are this connector's own, for one person. */
+export async function runTool(env: Env, ctx: ExecutionContext, name: string, given: any, person: number | null = null): Promise<{ text: string; data: Record<string, unknown> }> {
+  const { args, here } = await fromHere(env, person, name, given);
+  const answer = await run(env, ctx, name, args, person);
+  return here ? { text: `${answer.text}\n\nFrom: ${age(here)}`, data: { ...answer.data, location_seconds_old: Math.max(0, Math.round((Date.now() - here.at) / 1000)) } } : answer;
+}
+async function run(env: Env, ctx: ExecutionContext, name: string, args: any, person: number | null): Promise<{ text: string; data: Record<string, unknown> }> {
+  if (name === WHERE_TOOL.name) return whereAmI(env, person);
+  if (name === STOP_TOOL.name) {
+    const how = person === null ? "none" : await stopSharing(env, person);
+    if (person !== null && how !== "none") ctx.waitUntil(say(env, person, `From your Claude: ${STOPPED[how]}`));
+    return { text: STOPPED[how], data: { result: how } };
+  }
   if (name === ROUTE_TOOL.name && env.GOOGLE_MAPS_API_KEY) {
     const { text, data, mode } = await directions(env.GOOGLE_MAPS_API_KEY, env.TRACE, args, async (ask) => {
       const { made, ...extras } = await env.DB.trip(ask);
@@ -283,8 +318,8 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
     return reply({
       protocolVersion: VERSIONS.includes(wanted) ? wanted : VERSIONS[0],
       capabilities: { tools: {} },
-      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.6.0" },
-      instructions: INSTRUCTIONS,
+      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.7.0" },
+      instructions: instructions(!!env.GOOGLE_MAPS_API_KEY && !!(await getPerson(env.DB, person))?.maps),
     });
   }
   if (name === "tools/list") {
@@ -304,7 +339,7 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
       if (/"isError"\s*:\s*true|"error"\s*:\s*\{/.test(answer)) trace.fail(`Google said: ${answer}`);
       return new Response(answer, { headers: { "content-type": "application/json" } });
     }
-    const { text, data } = await runTool(env, ctx, name, args);
+    const { text, data } = await runTool(env, ctx, name, args, person);
     return reply({ content: [{ type: "text", text }], structuredContent: data });
   } catch (e) {
     if (e instanceof ToolError) {

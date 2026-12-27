@@ -13,6 +13,8 @@ const TRIES = {
     { station: "Bayfront", kinds: ["car_parks", "taxis", "taxi_stands", "bicycle_parking"] },
     { kinds: ["road_incidents", "floods"] },
   ],
+  my_location: {}, // nobody asks, so nobody's location: this only shows that it answers
+  stop_live_location: {},
   compute_routes: { origin: { address: "Orchard MRT Station" }, destination: { address: "Marina Bay Sands" }, travelMode: "TRANSIT" },
 };
 const keys = parseEnv(readFileSync(new URL(".env", import.meta.url), "utf8"));

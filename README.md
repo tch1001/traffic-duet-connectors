@@ -33,7 +33,23 @@ or link leaves those who are in alone. Someone you removed can't come back with 
 The password is for the bot. A connect code is what lets someone's Claude in: the bot makes it, it works once, and nobody
 can look it up later, you included. If someone lost theirs or you doubt a sign-in, send a new code or sign their Claude out.
 
-Friends have `/code`, `/usage` and `/leave`, which ends their access and deletes their data.
+Friends have `/help` (what they can ask Claude, from `src/abilities.ts`, which Claude's own instructions use too), `/code`,
+`/location`, `/usage` and `/leave`, which ends their access and deletes their data.
+
+## Where you are
+
+Share a location with the bot, and your own Claude can use it: "where am I?", "which bus stops are near me?", "how do I get to the Zoo
+from here?". On the phone, in the chat with the bot: the paperclip, Location, then Share My Live Location to be followed as you
+walk, or Send My Current Location for once. `/location` has a button for the second.
+
+- `my_location` gives the newest point, how old it is, and the stops and stations around it. Claude is not told by itself when you move:
+  it looks each time you ask. Other tools take `near_me`, and routes take `myLocation`.
+- `stop_live_location`, or the button under the bot's answer, ends a live location from afar. Telegram has no command for that: its
+  `stopMessageLiveLocation` is for a bot's own messages. But a bot may delete a message in a private chat for 48 hours, and Telegram's apps
+  for Android and iPhone stop sending when the message is gone. When Telegram refuses, the answer says that the phone may go on.
+- Only the newest point is kept (`src/whereabouts.ts`), until the sharing ends, or for an hour if it was sent once. It goes to nobody
+  else's Claude, and not into the log, `/people` or `connector_logs`. The log also blanks out positions that Claude types into a tool.
+- Google gets the position when a route or place search starts from it.
 
 ## Bus routes, first and last buses
 
@@ -89,6 +105,7 @@ arguments (so what was searched for), outcome, error, duration, and the status c
 - An outcome of `broke off` means the request never finished, for example because it ran out of processor time.
 - Entries go after 14 days. Long ones are cut, and at most 2,000 a day are kept per person (`src/log.ts`).
 - Keys, tokens, connect codes, the password, the invite link and the owner link are taken out before anything is stored.
+- Positions are taken out too. Names of places stay, so a search for a place by name shows.
 - What someone types before they are in is not kept at all, since it may be a try at the password.
 - Friends are told all this before anything they ask is recorded. Someone let in by an older version is sent a notice first, and
   what they ask is only kept once that has reached them. `/leave` deletes their entries at once.

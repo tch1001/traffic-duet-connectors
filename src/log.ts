@@ -71,6 +71,7 @@ export class Trace {
   private error: string | null = null;
   private calls: { to: string; status: number | string; ms: number; note?: string }[] = [];
   private started: Promise<Started | null> | null = null;
+  silent = false; // nothing worth an entry, such as a live location that moved
 
   constructor(private db: Pick<DurableObjectStub<Store>, "logStart" | "logEnd"> | null) {}
 
@@ -178,6 +179,8 @@ const LOOKS_SECRET = [
   /\b[0-9a-f]{40,}\b/gi, // the webhook secret, the owner link and anything hashed
   /\b[A-HJKMNP-Z2-9]{5}-[A-HJKMNP-Z2-9]{5}\b/gi, // connect codes, as the bot writes them
 ];
+// Where somebody is can be told from a position, whoever typed it. Names of places stay.
+const POSITION = /(?<![\d.])(?:1\.[0-5]\d+|10[34]\.\d{2,})(?!\.?\d)/g;
 const HIDDEN = "[hidden]";
 const readable = (text: string) => text.replace(/[\p{C}\p{Zl}\p{Zp}\s]+/gu, " ").trim();
 const cap = (text: string, most: number) => (text.length > most ? `${text.slice(0, most)}… (${text.length} letters)` : text);
@@ -215,6 +218,7 @@ export class Log {
     for (const secret of await (this.secrets ??= secretsOf(this.env))) out = out.replaceAll(secret, HIDDEN);
     out = readable(out);
     for (const look of LOOKS_SECRET) out = out.replace(look, HIDDEN);
+    out = out.replace(POSITION, "[position]");
     // A connect code typed with a space, or none, looks like two ordinary words: ask whether it is one.
     for (const [, maybe] of out.matchAll(/(?<![a-z0-9])(?=([a-z0-9]{5}[^a-z0-9]?[a-z0-9]{5})(?![a-z0-9]))/gi)) {
       if (await this.isCode(maybe)) out = out.replaceAll(maybe, HIDDEN);

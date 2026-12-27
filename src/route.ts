@@ -25,6 +25,7 @@ const PLACE = {
   properties: {
     address: { type: "string", maxLength: 300, description: "A name or address, as the user said it, with the town if they gave one, e.g. Bayfront MRT Station" },
     latLng: { type: "object", properties: { latitude: { type: "number" }, longitude: { type: "number" } }, required: ["latitude", "longitude"] },
+    myLocation: { type: "boolean", description: "true: where they are now, if they share their location with the Telegram bot" },
     placeId: { type: "string", maxLength: 300 },
   },
 };
@@ -63,6 +64,7 @@ export const ROUTE_TOOL = {
 
 interface Place {
   name: string;
+  shown?: string; // to people, where the name is only a position
   id?: string;
   sent: object;
 }
@@ -95,7 +97,7 @@ function place(given: any, what: string): Place {
   const at = pick(given, "latLng");
   if (Math.abs(at?.latitude) <= 90 && Math.abs(at?.longitude) <= 180) {
     const latLng = { latitude: Number(at.latitude), longitude: Number(at.longitude) };
-    return { name: `${latLng.latitude},${latLng.longitude}`, sent: { location: { latLng } } };
+    return { name: `${latLng.latitude},${latLng.longitude}`, ...(given.mine ? { shown: "your location" } : {}), sent: { location: { latLng } } };
   }
   throw new ToolError(`Give the ${what} as an address, a latLng or a placeId.`);
 }
@@ -274,7 +276,7 @@ export async function directions(key: string, trace: Trace, args: any, more?: (a
   for (const result of found.intermediates ?? []) if (via[result.intermediateWaypointRequestIndex ?? 0]) look(via[result.intermediateWaypointRequestIndex ?? 0], result);
 
   const routes: any[] = (answer.routes ?? []).slice(0, 4);
-  if (!routes.length) throw new ToolError(`Google Maps found no way from ${from.name} to ${to.name} by ${MODES[mode]}${wanted === undefined ? "" : " at that time"}.`);
+  if (!routes.length) throw new ToolError(`Google Maps found no way from ${from.shown ?? from.name} to ${to.shown ?? to.name} by ${MODES[mode]}${wanted === undefined ? "" : " at that time"}.`);
   const map = link(mode, from, to, via);
   const ways = routes.map((route) => {
     const rides = (route.legs ?? []).flatMap((leg: any) => leg.steps ?? []).filter((s: any) => s.transitDetails);
@@ -340,7 +342,7 @@ export async function directions(key: string, trace: Trace, args: any, more?: (a
     .filter((p) => p?.latitude !== undefined && p?.longitude !== undefined)
     .map((p) => ({ latitude: Math.round(p.latitude * 1e5) / 1e5, longitude: Math.round(p.longitude * 1e5) / 1e5 }));
   const text = [
-    `${from.name} to ${to.name} by ${MODES[mode]}`,
+    `${from.shown ?? from.name} to ${to.shown ?? to.name} by ${MODES[mode]}`.replace(/^y/, "Y"),
     ...(extras.alerts.length ? [`TRAIN ALERT on a line used here. ${extras.alerts.join("\n")}\nGoogle may not know about this, so think about another way.`] : []),
     ...told.map((t, i) => (told.length > 1 ? `Way ${i + 1}: ${t.text}` : t.text)),
     ...(unsure.length ? [`Google was not sure which place is meant by ${unsure.map((n) => `"${n}"`).join(" and ")}, so check it on the map.`] : []),
@@ -348,5 +350,5 @@ export async function directions(key: string, trace: Trace, args: any, more?: (a
     ...(ends.length === 2 ? [`Positions, for nearby_transport and find_bus_stops: start ${ends[0].latitude}, ${ends[0].longitude}; end ${ends[1].latitude}, ${ends[1].longitude}.`] : []),
     `Map: ${map}\nSource: Google Maps.`,
   ].join("\n\n");
-  return { text, data: { from: from.name, to: to.name, by: MODES[mode], ...(extras.alerts.length ? { train_alerts: extras.alerts } : {}), ...(ends.length === 2 ? { start: ends[0], end: ends[1] } : {}), routes: told.map((t) => t.data), map, source: "Google Maps" } as Record<string, unknown>, mode };
+  return { text, data: { from: from.shown ?? from.name, to: to.shown ?? to.name, by: MODES[mode], ...(extras.alerts.length ? { train_alerts: extras.alerts } : {}), ...(ends.length === 2 ? { start: ends[0], end: ends[1] } : {}), routes: told.map((t) => t.data), map, source: "Google Maps" } as Record<string, unknown>, mode };
 }

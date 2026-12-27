@@ -22,6 +22,7 @@ const asked = []; // calls to Google for a route
 const sent = []; // what the bot sent
 let ltaMode = "ok";
 let googleMode = "ok";
+let kept = 0; // a message that Telegram does not let the bot delete
 let blocked = 0; // someone who blocked the bot
 
 const bus = (min, over = {}) => ({
@@ -156,6 +157,7 @@ const start = (bindings, more = {}, tries = 1000) => new Miniflare(convertV4Mini
       const body = await request.json().catch(() => ({}));
       if (url.pathname.endsWith("/getMe")) return MfResponse.json({ ok: true, result: { username: "sample_bot" } });
       if (body.chat_id === blocked) return MfResponse.json({ ok: false, description: "Forbidden: bot was blocked by the user" }, { status: 403 });
+      if (kept && body.message_id === kept) return MfResponse.json({ ok: false, description: "Bad Request: message can't be deleted for everyone" }, { status: 400 });
       sent.push({ method: url.pathname.split("/").pop(), ...body });
       return MfResponse.json({ ok: true, result: {} });
     }
@@ -442,15 +444,15 @@ test("bus times, advice and stop search", async () => {
 
 test("friends have Google Maps from the start, until the owner turns it off", async () => {
   const names = async (c) => (await c.listTools()).tools.map((t) => t.name);
-  assert.deepEqual(await names(owner), ["next_bus", "find_bus_stops", "bus_info", "train_status", "nearby_transport", "compute_routes", "search_places", "search_along_route", "connector_logs"]);
-  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "bus_info", "train_status", "nearby_transport", "compute_routes", "search_places", "search_along_route"]);
+  assert.deepEqual(await names(owner), ["next_bus", "find_bus_stops", "bus_info", "train_status", "nearby_transport", "my_location", "stop_live_location", "compute_routes", "search_places", "search_along_route", "connector_logs"]);
+  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "bus_info", "train_status", "nearby_transport", "my_location", "stop_live_location", "compute_routes", "search_places", "search_along_route"]);
   const args = { origin: { address: "Secret Place" }, destination: { address: "Bayfront" } };
   assert.match((await call(owner, "compute_routes", args)).content[0].text, /by public transport/);
   assert.match((await call(owner, "search_places", { q: "x" })).content[0].text, /sample places/);
   assert.deepEqual(google.at(-1).body.params, { name: "search_places", arguments: { q: "x" } });
   assert.equal(google.at(-1).key, KEYS.GOOGLE_MAPS_API_KEY);
   await taps(OWNER, "maps:200"); // off
-  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "bus_info", "train_status", "nearby_transport"]);
+  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "bus_info", "train_status", "nearby_transport", "my_location", "stop_live_location"]);
   const n = google.length;
   assert.match((await call(priya, "compute_routes", args)).content[0].text, /not turned on for you/);
   await assert.rejects(call(owner, "made_up_tool", {}), /no such tool/);
@@ -569,6 +571,92 @@ test("trains and nearby places are answered from inside the database, and logged
   assert.equal(near.structuredContent.road_incidents[0].metres_away, 111);
   const e = await latest({ person: 100, action: "nearby_transport" });
   assert.match(`${e.outcome} ${e.upstream}`, /^ok lta TrafficIncidents 200/);
+});
+
+const MINUTES = (n) => Math.floor(Date.now() / 1000) + n * 60;
+/** Someone's phone sends where they are, all made up. edit: a live one that moved. */
+async function shares(from, message_id, latitude, over = {}, edit = false, about = {}) {
+  const n = sent.length;
+  const { live_period, ...more } = over;
+  const message = { message_id, from, chat: { id: from.id, type: "private" }, date: MINUTES(0), ...(edit && { edit_date: MINUTES(0) }), location: { latitude, longitude: 103.8318, ...(live_period && { live_period }), ...more }, ...about };
+  const res = await hook({ update_id: 3, [edit ? "edited_message" : "message"]: message });
+  assert.equal(res.status, 200, await res.text());
+  return sent.slice(n);
+}
+
+test("a live location is for one's own Claude: it follows, is used for 'near me', and leaves no trace in the log", async () => {
+  const mine = async (client, name, args = {}) => (await call(client, name, args)).content[0].text;
+  assert.match(await mine(priya, "my_location"), /^They share no location now\. .*Share My Live Location/);
+  assert.match(await mine(priya, "find_bus_stops", { near_me: true }), /They share no location now, so ask/);
+
+  const [reply] = await shares(PRIYA, 50, 1.3987654, { live_period: 3600, horizontal_accuracy: 9 });
+  assert.match(reply.text, /follow you as you walk.*\n\nOnly your own Claude can read it/s);
+  assert.ok(button(reply, "here:stop"));
+  assert.match(await mine(priya, "my_location"), /^Live location, from \d seconds? ago, to about 9 m\.\nPosition 1\.39877, 103\.83180/);
+  const before = (await log()).total;
+  assert.equal((await shares(PRIYA, 50, 1.3041234, { live_period: 3600 }, true)).length, 0, "no answer to each step");
+  assert.equal((await log()).total, before, "and no entry");
+  assert.match(await mine(priya, "my_location"), /Position 1\.30412, 103\.83180[\s\S]*Aft Orchard Fire Stn, St\. Andrew's Ave Nth \(09048\) 14 m/);
+
+  assert.match(await mine(priya, "find_bus_stops", { near_me: true, limit: 1 }), /^09048: .*\(14 m in a straight line\)\n\nFrom: Live location, from \d seconds? ago\.$/);
+  assert.match(await mine(priya, "nearby_transport", { near_me: true, kinds: ["road_incidents"] }), /^Near your location, .*[\s\S]*97 m away/);
+  await (await db()).run([["DELETE FROM calls WHERE person = 200 AND kind = 'maps'"]]); // earlier tests used them up
+  const way = await mine(priya, "compute_routes", { origin: { myLocation: true }, destination: { address: "Bayfront" }, travelMode: "WALK" });
+  assert.match(way, /^Your location to Bayfront/);
+  assert.deepEqual(asked.at(-1).body.origin, { location: { latLng: { latitude: 1.3041234, longitude: 103.8318 } } });
+  await call(priya, "find_bus_stops", { latitude: 1.3041234, longitude: 103.8318 }); // Claude may still type it itself
+
+  // The owner sees that there was a location, never where.
+  assert.match(await mine(owner, "my_location"), /They share no location now/);
+  const seen = JSON.stringify([await log({ person: 200 }), await (await db()).run([["SELECT * FROM log"], ["SELECT * FROM calls"]]), await mine(owner, "connector_logs", { person: "200", limit: 100 }), await taps(OWNER, "show:200"), await taps(OWNER, "log:200")]);
+  assert.ok(!/1\.304|1\.398|103\.83/.test(seen), "no position anywhere");
+  assert.match(seen, /started a live location/);
+  assert.match(seen, /near_me/);
+  assert.match(seen, /\[position\]/);
+});
+
+test("Claude or a button ends a live location: forgotten at once, and its message deleted", async () => {
+  const n = sent.length;
+  const stop = async (client = priya) => (await call(client, "stop_live_location", {})).content[0].text;
+  assert.match(await stop(owner), /There was no shared location/, "only one's own");
+  assert.match(await stop(), /Your live location has ended/);
+  assert.deepEqual(sent.slice(n).filter((m) => m.method === "deleteMessage"), [{ method: "deleteMessage", chat_id: 200, message_id: 50 }]);
+  await shares(PRIYA, 50, 1.31, { live_period: 3600 }, true);
+  assert.match((await call(priya, "my_location", {})).content[0].text, /share no location now/);
+  assert.equal((await (await db()).run([["SELECT * FROM whereabouts WHERE lat IS NOT NULL"]]))[0].rows.length, 0);
+
+  // Telegram refuses, as it does after 48 hours: then nobody is told that the phone has stopped.
+  await shares(PRIYA, 51, 1.31, { live_period: 0x7fffffff });
+  kept = 51;
+  assert.match(await stop(), /ignores your live location from now on.*your phone may still be sending.*tap Stop Sharing/);
+  kept = 0;
+
+  await shares(PRIYA, 52, 1.31, { live_period: 3600 });
+  const tapped = await taps(PRIYA, "here:stop");
+  assert.ok(tapped.some((m) => m.method === "deleteMessage" && m.message_id === 52) && tapped.some((m) => /has ended/.test(m.text ?? "")));
+
+  await shares(PRIYA, 53, 1.31, { live_period: 3600 });
+  await shares(PRIYA, 53, 1.31, {}, true); // they tapped Stop Sharing themselves
+  assert.match((await call(priya, "my_location", {})).content[0].text, /share no location now/);
+});
+
+test("a place sent once, a forwarded one, a stranger's, and /location and /help", async () => {
+  assert.match((await shares(PRIYA, 60, 1.3041))[0].text, /for an hour/);
+  assert.match((await call(priya, "my_location", {})).content[0].text, /^Location sent once/);
+  const card = await writes(PRIYA, "/location");
+  assert.ok(button(card[0], "here:stop"));
+  assert.equal(card[1].reply_markup.keyboard[0][0].request_location, true);
+  assert.match((await taps(PRIYA, "here:stop")).at(-1).text, /is forgotten/);
+  assert.match((await shares(PRIYA, 61, 1.3041, {}, false, { forward_origin: { type: "user" } }))[0].text, /forwarded/);
+  assert.match((await shares({ id: 500, first_name: "Stranger" }, 62, 1.3041))[0].text, /To get in|Nobody new/);
+  assert.equal((await (await db()).run([["SELECT * FROM whereabouts WHERE lat IS NOT NULL"]]))[0].rows.length, 0);
+  await (await db()).run([["DELETE FROM people WHERE id = 500"]]);
+
+  assert.match((await writes(PRIYA, "/help"))[0].text, /Which bus stops are near me\?[\s\S]*Google Maps|Which bus stops are near me\?/);
+  assert.match((await writes(OWNER, "/help")).filter((m) => m.method === "sendMessage").at(-1).text, /^What you can ask your Claude:/);
+  const { result } = await (await rpc(priyaTokens.access_token, "initialize", { protocolVersion: "2025-11-25" })).json();
+  for (const { name } of (await priya.listTools()).tools.filter((x) => !/^search_|^lookup_|^resolve_/.test(x.name))) assert.ok(result.instructions.includes(name), `the instructions name ${name}`);
+  assert.ok(result.instructions.length < 4000, String(result.instructions.length));
 });
 
 test("the self-check runs a tool only for someone with the bot's secret", async () => {
@@ -780,12 +868,16 @@ test("a daily limit stops a friend, not the owner", async () => {
 test("a removed friend is out at once and stays out", async () => {
   assert.equal((await rpc(priyaTokens.access_token, "tools/list")).status, 200);
   const spare = codeIn(await writes(PRIYA, "/code"));
+  await shares(PRIYA, 70, 1.3041, { live_period: 3600 });
   assert.ok((await taps(OWNER, "out:200")).some((m) => m.chat_id === 200 && /has ended/.test(m.text)));
   assert.equal((await rpc(priyaTokens.access_token, "tools/list")).status, 401);
   assert.equal((await token({ grant_type: "refresh_token", refresh_token: priyaTokens.refresh_token, client_id: CLAUDE })).status, 400);
   assert.equal((await submit(await openPage(), { code: spare })).status, 403);
   assert.equal(codeIn(await writes(PRIYA, "/code")), undefined);
   assert.match(await guessed(PRIYA, PASSWORD), /can't join/, "the password doesn't bring them back");
+  assert.ok(sent.some((m) => m.method === "deleteMessage" && m.message_id === 70), "their live location ends too");
+  await shares(PRIYA, 70, 1.3042, { live_period: 3600 }, true);
+  assert.equal((await (await db()).run([["SELECT * FROM whereabouts WHERE person = 200"]]))[0].rows.length, 0);
 });
 
 test("no handle, groups, /tell and /leave", async () => {

@@ -10,6 +10,7 @@ import { Log, LOG_TABLES, sgStamp, Trace, type End, type Filter, type Start } fr
 import { nearby } from "./nearby";
 import { trainStatus } from "./trains";
 import { type Ask, type Extras, tripExtras } from "./trip";
+import { describe, inSingapore, PLACE_TABLES, type Shared, type Told, Whereabouts } from "./whereabouts";
 
 export type Value = string | number | null;
 export type Row = Record<string, Value>;
@@ -36,7 +37,8 @@ const TABLES = `
   CREATE TABLE IF NOT EXISTS sign_ins (key TEXT PRIMARY KEY, value TEXT NOT NULL, metadata TEXT, expires INTEGER);
   ${LOG_TABLES}
   ${DOOR_TABLES}
-  ${LINE_TABLES}`;
+  ${LINE_TABLES}
+  ${PLACE_TABLES}`;
 
 export class Store extends DurableObject {
   private sql = this.ctx.storage.sql;
@@ -47,6 +49,7 @@ export class Store extends DurableObject {
   private lines = new Lines((...s) => this.one(s).rows, (work) => this.ctx.storage.transactionSync(work), this.key);
 
   private feeds = new Feeds(this.key);
+  private where = new Whereabouts((...s) => this.one(s).rows);
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env as never);
@@ -55,7 +58,7 @@ export class Store extends DurableObject {
     if (!this.one(["SELECT 1 FROM pragma_table_info('people') WHERE name = 'told'"]).rows.length) {
       this.sql.exec("ALTER TABLE people ADD COLUMN told INTEGER NOT NULL DEFAULT 0");
     }
-    if (this.key()) ctx.blockConcurrencyWhile(() => this.wake());
+    ctx.blockConcurrencyWhile(() => this.wake());
     // Once a day at most, drop what is no longer needed.
     const now = Date.now();
     const { rows } = this.one(["SELECT at FROM meta WHERE key = 'tidied'"]);
@@ -131,6 +134,28 @@ export class Store extends DurableObject {
     }
   }
 
+  // ---- where someone is, for themselves only
+
+  async share(person: number, shared: Shared): Promise<boolean> {
+    const kept = this.where.share(person, shared);
+    if (kept) await this.wake();
+    return kept;
+  }
+  whereIs(person: number): Told {
+    return this.where.find(person);
+  }
+  stopSharing(person: number) {
+    return this.where.stop(person);
+  }
+  /** The same in words, with what is around. Without LTA's list of stops there is still the position. */
+  async whereAmI(person: number): Promise<Told & { told: ReturnType<typeof describe> | null; made: Trace["made"] }> {
+    const trace = new Trace(null);
+    const found = this.where.find(person);
+    if (!found.here) return { ...found, told: null, made: [] };
+    const known = inSingapore(found.here) && (await this.needStops(trace).then(() => true, () => false));
+    return { ...found, told: describe(found.here, known ? this.lines.near(found.here.latitude, found.here.longitude, 600) : []), made: trace.made };
+  }
+
   // ---- the password and the invite link
 
   doorState() {
@@ -191,14 +216,16 @@ export class Store extends DurableObject {
   }
   /** There is one alarm for everything that happens by itself: whatever is due first sets it. */
   private async wake() {
-    const due = Math.max(this.lines.due(), Date.now() + 500);
+    const next = Math.min(this.key() ? this.lines.due() : Infinity, this.where.due());
+    if (next === Infinity) return;
+    const due = Math.max(next, Date.now() + 500);
     const set = await this.ctx.storage.getAlarm();
     if (set === null || set > due) await this.ctx.storage.setAlarm(due);
   }
   async alarm() {
     await this.logTidy();
-    if (!this.key()) return;
-    await this.lines.work();
+    this.where.tidy();
+    if (this.key()) await this.lines.work();
     await this.wake();
   }
 }

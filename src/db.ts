@@ -51,6 +51,7 @@ export const setStatus = async (db: Db, id: number, status: "in" | "out") => {
       id, status, Date.now(),
     ],
     ["DELETE FROM codes WHERE person = ?1 AND ?2 = 'out'", id, status],
+    ["DELETE FROM whereabouts WHERE person = ?1 AND ?2 = 'out'", id, status],
   ]);
   return done.changes > 0;
 };
@@ -73,6 +74,7 @@ export const forget = (db: Db, id: number) =>
     ["DELETE FROM log_days WHERE person = ?", id],
     ["DELETE FROM calls WHERE person = ?", id],
     ["DELETE FROM codes WHERE person = ?", id],
+    ["DELETE FROM whereabouts WHERE person = ?", id],
     ["DELETE FROM people WHERE id = ? AND owner = 0 AND status <> 'out'", id],
     ["UPDATE people SET name = 'Removed', handle = NULL WHERE id = ? AND status = 'out'", id], // their ID stays, so that they stay out
   ]);

@@ -4,8 +4,11 @@ import { DurableObject } from "cloudflare:workers";
 import { loadStops, ToolError } from "./bus";
 import { validCode } from "./db";
 import { Door, DOOR_TABLES } from "./door";
+import { Feeds } from "./feeds";
 import { LINE_TABLES, Lines } from "./lines";
 import { Log, LOG_TABLES, sgStamp, Trace, type End, type Filter, type Start } from "./log";
+import { trainStatus } from "./trains";
+import { type Ask, type Extras, tripExtras } from "./trip";
 
 export type Value = string | number | null;
 export type Row = Record<string, Value>;
@@ -41,6 +44,8 @@ export class Store extends DurableObject {
 
   private key = () => (this.env as { LTA_ACCOUNT_KEY?: string }).LTA_ACCOUNT_KEY;
   private lines = new Lines((...s) => this.one(s).rows, (work) => this.ctx.storage.transactionSync(work), this.key);
+
+  private feeds = new Feeds(this.key);
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env as never);
@@ -87,17 +92,32 @@ export class Store extends DurableObject {
     }
   }
 
+  private async needStops(trace: Trace) {
+    if (this.one(["SELECT 1 FROM meta WHERE key = 'stops'"]).rows.length) return;
+    const { problem, made } = await this.loadStops(this.key());
+    trace.add(made);
+    if (problem) throw new ToolError(problem);
+  }
+  /** What LTA adds to a way that Google found. Without it the way still stands. */
+  async trip(ask: Ask): Promise<Extras & { made: Trace["made"] }> {
+    const trace = new Trace(null);
+    try {
+      if (ask.buses.length) await this.needStops(trace);
+      return { ...(await tripExtras(ask, this.lines, this.feeds, { LTA_ACCOUNT_KEY: this.key(), TRACE: trace })), made: trace.made };
+    } catch (e) {
+      if (e instanceof ToolError) return { buses: [], alerts: [], problems: ["Live bus and train information from LTA could not be fetched just now."], made: trace.made };
+      throw e;
+    }
+  }
+
   // ---- questions about transport, answered in here for the processor time
 
   async transport(tool: string, args: any): Promise<{ text: string; data: Record<string, unknown>; problem: string | null; made: Trace["made"] }> {
     const trace = new Trace(null);
     try {
-      if (!this.one(["SELECT 1 FROM meta WHERE key = 'stops'"]).rows.length) {
-        const { problem, made } = await this.loadStops(this.key());
-        trace.add(made);
-        if (problem) throw new ToolError(problem);
-      }
+      if (tool === "train_status") return { ...(await trainStatus(this.feeds, trace, args)), problem: null, made: trace.made };
       if (tool !== "bus_info") throw new Error(`no tool ${tool}`);
+      await this.needStops(trace);
       return { ...this.lines.info(args), problem: null, made: trace.made };
     } catch (e) {
       if (e instanceof ToolError) return { text: "", data: {}, problem: e.message, made: trace.made };

@@ -8,6 +8,7 @@ const TRIES = {
   next_bus: { stop_code: "09048" },
   find_bus_stops: { text: "Orchard" },
   bus_info: { from_stop: "09048", to_stop: "03509" },
+  train_status: [{ station: "Orchard" }, { line: "Circle Line" }, {}],
   compute_routes: { origin: { address: "Orchard MRT Station" }, destination: { address: "Marina Bay Sands" }, travelMode: "TRANSIT" },
 };
 const keys = parseEnv(readFileSync(new URL(".env", import.meta.url), "utf8"));

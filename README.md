@@ -41,6 +41,12 @@ Friends have `/code`, `/usage` and `/leave`, which ends their access and deletes
 from LTA's timetable (`src/lines.ts`). That table has about 27,000 rows, so the database loads it by itself once a week, a few pages at
 a time, and keeps the old one if that fails. Times after midnight count as the evening before. Public holidays are not in LTA's data.
 
+## Trains
+
+`train_status` gives disruptions and delays, how crowded a station is now and in the next hours, and lifts under maintenance
+(`src/trains.ts`). LTA has no live train times. Station names come from `src/stations.ts`, made from LTA's own list, and a crowding
+figure that LTA has stopped renewing is left out.
+
 ## Finding the way
 
 Ask Claude something like "how do I get from Bayfront MRT to the Singapore Zoo tomorrow at 9?". `compute_routes` answers with
@@ -51,7 +57,9 @@ every step, from Google's Routes API (`src/route.ts`):
     2. Train Downtown Line (DT) towards Bukit Panjang: board at Bayfront at 09:02, get off at Stevens at 09:13 (6 stops, 11 min)
     ...
 
-On foot or by car it gives the turns. The times are Google's, so for the bus you are about to catch, ask for live times too.
+On foot or by car it gives the turns. For a trip that starts now it adds LTA's live times of the first bus and when to leave, and it
+warns when LTA reports trouble on a train line used (`src/trip.ts`). Google names bus stops, LTA numbers them, so the stop number
+is found by position and name, and the answer says when it is only probable.
 Google's own Maps tools, which are passed on as they are, have a tool of the same name without steps. This one replaces it.
 
 ## How access works
@@ -85,7 +93,7 @@ arguments (so what was searched for), outcome, error, duration, and the status c
 - Google's Maps Demo Key is for testing only, about 100 requests a day, and you answer for what others do with it.
   Maps is on for each friend you let in, and all of you share those requests. You can turn it off per person.
 - LTA allows 10 million calls a day. The key must stay secret, and the data needs a credit line, which the bot shows.
-- Campus shuttles and the MRT have no live times here.
+- Campus shuttles and trains have no live times here.
 
 `node check.mjs` tries every tool of the connector that is online on the real feeds, and says which ones answer.
 `npm install` and `npm test` run the tests on made-up data, in Cloudflare's own runtime.

@@ -402,7 +402,7 @@ export async function handleTelegram(request: Request, env: Env, ctx: ExecutionC
   if (update.setup && typeof update.try === "string") {
     // check.mjs tries the tools on the real feeds. They only read, and say nothing about people.
     env.TRACE.begin("sign-in", `check.mjs tries ${update.try}`);
-    return Response.json(await runTool(env, ctx, update.try, update.args ?? {}).then(({ text }) => ({ text }), (e) => (env.TRACE.fail(e instanceof Error ? e.message : e), { problem: e instanceof ToolError ? e.message : "It broke. /problems shows why." })));
+    return Response.json(await runTool(env, ctx, update.try, update.args ?? {}).then(({ text }) => ({ text }), (e) => (env.TRACE.fail(e instanceof Error ? e.message : e), { problem: e instanceof ToolError ? e.message : `It broke: ${e instanceof Error ? e.message : e}` })));
   }
   if (update.setup) {
     env.TRACE.begin("sign-in", "setup.mjs checks the bot address");

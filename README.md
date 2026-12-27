@@ -35,6 +35,19 @@ can look it up later, you included. If someone lost theirs or you doubt a sign-i
 
 Friends have `/code`, `/usage` and `/leave`, which ends their access and deletes their data.
 
+## Finding the way
+
+Ask Claude something like "how do I get from Bayfront MRT to the Singapore Zoo tomorrow at 9?". `compute_routes` answers with
+every step, from Google's Routes API (`src/route.ts`):
+
+    1 h 12 min, 26.5 km. Leave Tue 29 Dec at 09:00, arrive at 10:12 (Singapore time)
+    1. Walk 1 min (254 m): Take entrance A
+    2. Train Downtown Line (DT) towards Bukit Panjang: board at Bayfront at 09:02, get off at Stevens at 09:13 (6 stops, 11 min)
+    ...
+
+On foot or by car it gives the turns. The times are Google's, so for the bus you are about to catch, ask for live times too.
+Google's own Maps tools, which are passed on as they are, have a tool of the same name without steps. This one replaces it.
+
 ## How access works
 
 - Every request needs a sign-in, and each sign-in belongs to one Telegram ID. IDs never change, handles can.

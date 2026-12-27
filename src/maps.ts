@@ -6,6 +6,9 @@ import type { Db } from "./store";
 
 const GOOGLE = "https://mapstools.googleapis.com/mcp";
 const DAY = 24 * 3600_000;
+export const SPENT =
+  "Google Maps has no requests left for this connector right now. Everyone here shares about 100 a day. Try again in a few minutes, and if it " +
+  "still says this, tomorrow.";
 export interface Tool {
   name: string;
   [field: string]: unknown;
@@ -23,7 +26,7 @@ async function ask(key: string, trace: Trace, message: { method: string; [field:
   } catch {
     throw new ToolError("Google Maps did not answer in time. Try again in a moment.");
   }
-  if (res.status === 429) throw new ToolError("The Google Maps key has used up its requests for now.");
+  if (res.status === 429) throw new ToolError(SPENT);
   if (!res.ok) throw new ToolError(`Google Maps refused the request (${res.status}). The key may be wrong or out of requests.`);
   const text = await res.text();
   if (!res.headers.get("content-type")?.includes("text/event-stream")) return text;

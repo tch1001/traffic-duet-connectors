@@ -18,6 +18,7 @@ const derive = (use) => createHash("sha256").update(`${use}:${KEYS.TELEGRAM_BOT_
 
 const lta = []; // calls to LTA
 const google = []; // calls to Google
+const asked = []; // calls to Google for a route
 const sent = []; // what the bot sent
 let ltaMode = "ok";
 let googleMode = "ok";
@@ -62,10 +63,49 @@ async function fakeGoogle(request) {
   google.push({ body, key: request.headers.get("x-goog-api-key") });
   if (googleMode === "refuses") return MfResponse.json({ jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: `no route from ${body.params.arguments.origin.address} with ${KEYS.GOOGLE_MAPS_API_KEY}` }] } });
   const result = body.method === "tools/list"
-    ? { tools: [{ name: "compute_routes", description: "sample", inputSchema: { type: "object", properties: {} } }] }
-    : { content: [{ type: "text", text: "sample route: 5 min walk" }] };
+    ? { tools: ["search_places", "compute_routes", "search_along_route"].map((name) => ({ name, description: "sample", inputSchema: { type: "object", properties: {} } })) }
+    : body.params.name === "compute_routes" ? { content: [], structuredContent: { routes: [{ retrievalToken: "sample-token" }] } }
+    : { content: [{ type: "text", text: "sample places" }] };
   // Google may answer as a stream, so the test does too
   return new MfResponse(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+}
+
+const walk = (distanceMeters, s, instructions) => ({ distanceMeters, staticDuration: `${s}s`, navigationInstruction: { instructions }, travelMode: "WALK" });
+const ride = (type, name, nameShort, headsign, from, to, stopCount) => ({
+  distanceMeters: 5000, staticDuration: `${(Date.parse(to[1]) - Date.parse(from[1])) / 1000}s`, travelMode: "TRANSIT",
+  transitDetails: {
+    headsign, stopCount, transitLine: { name, nameShort, vehicle: { type, name: { text: "Sample" } } },
+    stopDetails: {
+      departureStop: { name: from[0], location: { latLng: { latitude: 1.28, longitude: 103.85 } } }, departureTime: from[1],
+      arrivalStop: { name: to[0], location: { latLng: { latitude: 1.3, longitude: 103.83 } } }, arrivalTime: to[1],
+    },
+    localizedValues: { departureTime: { timeZone: "Asia/Singapore" } },
+  },
+});
+const SOON = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10); // Google knows public transport 100 days ahead
+const SOON_SAID = new Date(SOON).toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" }).replace(",", "");
+const BY_TRAIN = { distanceMeters: 10900, duration: "2040s", legs: [{ steps: [
+  walk(20, 20, "Head north"), walk(100, 100, "Take entrance A\nTake the stairs"),
+  ride("SUBWAY", "Sample Line", "SL", "North End", ["Bayfront", `${SOON}T01:02:53Z`], ["Middle", `${SOON}T01:12:00Z`], 6),
+  walk(60, 60, "Take exit 1"),
+  ride("BUS", "36", "36", undefined, ["Opp Middle Stn", `${SOON}T01:20:00Z`], ["Zoo", `${SOON}T01:33:00Z`], 1),
+  walk(60, 60, ""),
+] }] };
+/** Google's Routes API. */
+async function fakeRoutes(request) {
+  const body = await request.json();
+  asked.push({ body, key: request.headers.get("x-goog-api-key"), mask: request.headers.get("x-goog-fieldmask") });
+  const no = (status, message) => MfResponse.json({ error: { code: status, message } }, { status });
+  if (googleMode === "refuses") return no(403, `not allowed from ${body.origin.address} with ${KEYS.GOOGLE_MAPS_API_KEY}`);
+  if (googleMode === "spent") return no(429, "Quota exceeded");
+  if (googleMode === "picky") return no(400, "Sample reason.");
+  if (googleMode === "html") return new MfResponse("<html>sorry</html>");
+  const known = (place) => ({ geocoderStatus: place.address === "Nowhere" ? { code: 5 } : {}, placeId: place.address && `id-${place.address.length}`, ...(place.address === "The Zoo" ? { partialMatch: true } : {}) });
+  const geocodingResults = { origin: known(body.origin), destination: known(body.destination) };
+  if (body.origin.address === "Nowhere" || body.origin.address === "Island") return MfResponse.json({ geocodingResults });
+  const turns = { distanceMeters: 1500, duration: "600s", warnings: ["This route has tolls."], legs: [{ steps: Array.from({ length: body.origin.address === "Far" ? 70 : 2 }, (_, i) => ({ ...walk(750, 300, `Turn ${i}\nToll road`), travelMode: body.travelMode })) }] };
+  const route = body.travelMode === "TRANSIT" ? BY_TRAIN : turns;
+  return MfResponse.json({ geocodingResults, routes: body.computeAlternativeRoutes ? [route, { ...route, legs: [{ steps: [walk(260, 5, "In the station"), ...route.legs[0].steps.slice(2)] }] }] : [route] });
 }
 
 const start = (bindings, more = {}, tries = 1000) => new Miniflare(convertV4MiniflareOptions({
@@ -76,6 +116,7 @@ const start = (bindings, more = {}, tries = 1000) => new Miniflare(convertV4Mini
     const url = new URL(request.url);
     if (url.host === "datamall2.mytransport.sg") return fakeLta(url, request);
     if (url.host === "mapstools.googleapis.com") return fakeGoogle(request);
+    if (url.href === "https://routes.googleapis.com/directions/v2:computeRoutes") return fakeRoutes(request);
     if (url.host === "api.telegram.org") {
       assert.ok(url.pathname.startsWith(`/bot${KEYS.TELEGRAM_BOT_TOKEN}/`));
       const body = await request.json().catch(() => ({}));
@@ -367,11 +408,12 @@ test("bus times, advice and stop search", async () => {
 
 test("friends have Google Maps from the start, until the owner turns it off", async () => {
   const names = async (c) => (await c.listTools()).tools.map((t) => t.name);
-  assert.deepEqual(await names(owner), ["next_bus", "find_bus_stops", "compute_routes", "connector_logs"]);
-  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "compute_routes"]);
+  assert.deepEqual(await names(owner), ["next_bus", "find_bus_stops", "compute_routes", "search_places", "search_along_route", "connector_logs"]);
+  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "compute_routes", "search_places", "search_along_route"]);
   const args = { origin: { address: "Secret Place" }, destination: { address: "Bayfront" } };
-  assert.match((await call(owner, "compute_routes", args)).content[0].text, /sample route/);
-  assert.deepEqual(google.at(-1).body.params, { name: "compute_routes", arguments: args });
+  assert.match((await call(owner, "compute_routes", args)).content[0].text, /by public transport/);
+  assert.match((await call(owner, "search_places", { q: "x" })).content[0].text, /sample places/);
+  assert.deepEqual(google.at(-1).body.params, { name: "search_places", arguments: { q: "x" } });
   assert.equal(google.at(-1).key, KEYS.GOOGLE_MAPS_API_KEY);
   await taps(OWNER, "maps:200"); // off
   assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops"]);
@@ -448,9 +490,12 @@ test("no key, token, code or owner link gets into the log, wherever it is typed"
     await call(priya, "find_bus_stops", { text });
   }
   googleMode = "refuses";
-  await call(owner, "compute_routes", { origin: { address: `Home ${KEYS.LTA_ACCOUNT_KEY}` } });
+  const refused = await call(owner, "compute_routes", { origin: { address: `Home ${KEYS.LTA_ACCOUNT_KEY}` }, destination: { address: "Zoo" } });
+  await call(owner, "search_places", { origin: { address: `Home ${KEYS.LTA_ACCOUNT_KEY}` } });
   googleMode = "ok";
-  const maps = await latest({ person: 100, action: "compute_routes" });
+  assert.ok(!JSON.stringify(refused).includes(KEYS.GOOGLE_MAPS_API_KEY));
+  assert.equal((await latest({ person: 100, action: "compute_routes" })).outcome, "error");
+  const maps = await latest({ person: 100, action: "search_places" });
   assert.equal(maps.outcome, "error", "Google's no inside a good answer counts");
   assert.match(maps.error, /no route from Home \[hidden\] with \[hidden\]/);
 
@@ -460,6 +505,72 @@ test("no key, token, code or owner link gets into the log, wherever it is typed"
   for (const secret of secrets) assert.ok(!everything.includes(secret.toLowerCase()), secret);
   assert.ok(everything.includes("my code is [hidden]"));
   assert.equal((await latest({ person: 200, action: "/start" })).args, "[hidden]");
+});
+
+test("directions give every step, by public transport, on foot and by car", async () => {
+  const route = (args) => call(owner, "compute_routes", { origin: { address: "Bayfront" }, destination: { address: "Zoo" }, ...args });
+  const r = await route({ travelMode: "TRANSIT", departureTime: `${SOON}T09:00:00+08:00` });
+  assert.equal(r.content[0].text, [
+    "Bayfront to Zoo by public transport",
+    `34 min, 10.9 km. Leave ${SOON_SAID} at 09:00, arrive at 09:34 (Singapore time)\n` +
+    "1. Walk 2 min (120 m): Head north; Take entrance A, Take the stairs\n" +
+    "2. Train Sample Line (SL) towards North End: board at Bayfront at 09:02, get off at Middle at 09:12 (6 stops, 9 min)\n" +
+    "3. Walk 1 min (60 m): Take exit 1\n" +
+    "4. Bus 36: board at Opp Middle Stn at 09:20, get off at Zoo at 09:33 (1 stop, 13 min)\n" +
+    "5. Walk 1 min (60 m)",
+    "These times are Google's, not live from LTA. For live times of a bus, find its stop with find_bus_stops and call next_bus.",
+    "Map: https://www.google.com/maps/dir/?api=1&origin=Bayfront&origin_place_id=id-8&destination=Zoo&destination_place_id=id-3&travelmode=transit\nSource: Google Maps.",
+  ].join("\n\n"));
+  const { steps, minutes } = r.structuredContent.routes[0];
+  assert.deepEqual([minutes, steps.length, steps[3].line, steps[3].stops, steps[3].board.latitude], [34, 5, "36", 1, 1.28]);
+  const google = asked.at(-1);
+  assert.equal(google.key, KEYS.GOOGLE_MAPS_API_KEY);
+  assert.match(google.mask, /routes\.legs\.steps\.transitDetails\.stopDetails/);
+  assert.deepEqual([google.body.travelMode, google.body.departureTime, google.body.routingPreference], ["TRANSIT", `${SOON}T01:00:00.000Z`, undefined]);
+
+  // What a Claude that still has the old tool's description would send.
+  await route({ travel_mode: "TRANSIT", arrival_time: `${SOON} 10:00`, origin: { lat_lng: { latitude: 1.28, longitude: 103.85 } }, destination: { place_id: "abc" }, include_polyline: true, location_bias: { latitude: 1, longitude: 103 } });
+  const { arrivalTime, origin, destination, ...others } = asked.at(-1).body;
+  assert.deepEqual([arrivalTime, origin, destination], [`${SOON}T02:00:00.000Z`, { location: { latLng: { latitude: 1.28, longitude: 103.85 } } }, { placeId: "abc" }]);
+  assert.deepEqual(Object.keys(others).sort(), ["languageCode", "regionCode", "travelMode", "units"]);
+
+  const ways = (await route({ travelMode: "TRANSIT", computeAlternativeRoutes: true, destination: "The Zoo" })).content[0].text;
+  assert.match(ways, /Way 1: 34 min[\s\S]*Way 2: [\s\S]*Google counts almost no time for some of the walking here, so allow about 3 min more/);
+  assert.match(ways, /not sure which place is meant by "The Zoo"/);
+
+  const foot = (await route({ travelMode: "WALK", arrivalTime: `${SOON}T09:00:00+08:00` })).content[0].text;
+  assert.match(foot, /by walking\n\n10 min, 1\.5 km\. Leave .* at 08:50, arrive at 09:00.*\n1\. Turn 0, Toll road \(750 m\)\n2\. Turn 1/);
+  assert.ok(!("arrivalTime" in asked.at(-1).body) && !/LTA/.test(foot));
+  const car = await route({ travelMode: "DRIVE", intermediateWaypoints: [{ address: "Orchard" }], routingPreference: "ROUTING_PREFERENCE_TRAFFIC_AWARE_OPTIMAL", retrievalToken: true });
+  assert.match(car.content[0].text, /Google says: This route has tolls[\s\S]*waypoints=Orchard&travelmode=driving[\s\S]*retrievalToken for search_along_route.*sample-token$/);
+  assert.deepEqual([asked.at(-1).body.routingPreference, asked.at(-1).body.intermediates], ["TRAFFIC_AWARE_OPTIMAL", [{ address: "Orchard" }]]);
+  assert.match((await route({ travelMode: "DRIVE", origin: "Far" })).content[0].text, /\n60\. .*\n\.\.\. and 10 more steps/);
+});
+
+test("directions that can't be given say why", async () => {
+  const route = async (args) => {
+    const r = await call(owner, "compute_routes", { origin: { address: "Bayfront" }, destination: { address: "Zoo" }, travelMode: "TRANSIT", ...args });
+    assert.equal(r.isError, true);
+    return r.content[0].text;
+  };
+  assert.match(await route({ origin: { address: "Nowhere" } }), /does not know "Nowhere"/);
+  assert.match(await route({ origin: { address: "Island" } }), /no way from Island to Zoo by public transport\.$/);
+  const before = asked.length;
+  assert.match(await route({ origin: {} }), /Give the origin/);
+  assert.match(await route({ destination: undefined }), /Give the destination/);
+  assert.match(await route({ travelMode: "FLY" }), /must be one of TRANSIT/);
+  assert.match(await route({ departureTime: "soon" }), /departureTime must be a date/);
+  assert.match(await route({ departureTime: `${SOON}T09:00:00Z`, arrivalTime: `${SOON}T09:00:00Z` }), /not both/);
+  assert.match(await route({ departureTime: "2020-01-04T09:00:00Z" }), /7 days ago/);
+  assert.match(await route({ intermediateWaypoints: [{ address: "Orchard" }] }), /stops on the way/);
+  assert.equal(asked.length, before, "none of these cost a request to Google");
+  for (const [mode, says] of [["spent", /no requests left.*about 100 a day/], ["picky", /did not accept this request: Sample reason/], ["html", /could not be read/], ["refuses", /refused the request \(403\)/]]) {
+    googleMode = mode;
+    assert.match(await route({}), says);
+  }
+  googleMode = "ok";
+  const e = await latest({ person: 100, action: "compute_routes" });
+  assert.match(`${e.outcome} ${e.error} ${e.upstream}`, /^error .*refused.*google routes 403/);
 });
 
 test("long and odd text is cut and cleaned", async () => {
@@ -680,7 +791,7 @@ test("with keys missing it refuses, or says plainly what is missing", async () =
     mf = start({ TELEGRAM_BOT_TOKEN: KEYS.TELEGRAM_BOT_TOKEN, GOOGLE_MAPS_API_KEY: KEYS.GOOGLE_MAPS_API_KEY });
     const client = await connect((await signIn(codeIn(await writes(OWNER, `/start ${derive("owner")}`)))).access_token);
     assert.match((await call(client, "next_bus", { stop_code: "09048" })).content[0].text, /LTA key has not been added/);
-    assert.match((await call(client, "compute_routes", {})).content[0].text, /sample route/);
+    assert.match((await call(client, "compute_routes", { origin: "A", destination: "B" })).content[0].text, /by public transport/);
   } finally {
     await mf.dispose();
     mf = keep;

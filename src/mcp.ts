@@ -2,9 +2,10 @@
 import { advise } from "./advice";
 import { busArrivals, findStops, getStop, sgTime, ToolError, type Service } from "./bus";
 import { admit, firstAlertToday, FRIEND_DAILY, FRIEND_MAPS_DAILY, getOwner, getPerson, type Kind } from "./db";
-import { callMaps, mapsTools } from "./maps";
+import { callMaps, mapsTools, type Tool } from "./maps";
 import { label, say } from "./bot";
-import { LOG_DAYS } from "./log";
+import { directions, ROUTE_TOOL } from "./route";
+import { LOG_DAYS, type Trace } from "./log";
 import type { Env } from "./index";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -17,7 +18,8 @@ const INSTRUCTIONS =
   "stop, use find_bus_stops and check with them, since each side of the road has its own stop. Times change by the minute, so " +
   "call again each time instead of reusing an answer. The bus tools don't cover campus or private shuttles, or the MRT. If Google Maps " +
   "tools are listed, use them for places, routes and walking times: they give no live bus arrivals, and the key allows few " +
-  `requests a day. ${LICENCE}`;
+  "requests a day. For 'how do I get there', call compute_routes and tell them its steps: where to walk, which train or bus to take " +
+  `and in which direction, and where to get off. ${LICENCE}`;
 
 const READ_ONLY = { readOnlyHint: true, openWorldHint: true };
 const BUS_TOOLS = [
@@ -169,6 +171,18 @@ async function findBusStops(env: Env, ctx: ExecutionContext, args: any) {
   return { text: lines.join("\n") || `No bus stop matches "${text}". Try fewer words or the road name.`, data: { stops } };
 }
 
+/** Google's search along a route needs a token that only Google's own compute_routes gives. */
+const alongRoute = (tool: Tool): Tool =>
+  tool.name === "search_along_route" ? { ...tool, description: `${tool.description ?? ""}\n\nFor the token, call compute_routes with retrievalToken set to true.` } : tool;
+async function routeToken(key: string, trace: Trace, args: any): Promise<string | undefined> {
+  const { retrievalToken: _, ...theirs } = args;
+  try {
+    return JSON.parse(await callMaps(key, trace, 1, ROUTE_TOOL.name, theirs)).result?.structuredContent?.routes?.[0]?.retrievalToken;
+  } catch {
+    return undefined; // the steps are still worth having
+  }
+}
+
 /** Why the gate refused, and a word to the owner the first time a friend runs into their limit today. */
 async function refusal(env: Env, ctx: ExecutionContext, id: number, kind: Kind): Promise<string> {
   const person = await getPerson(env.DB, id);
@@ -207,6 +221,7 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
   const isCall = message.method === "tools/call";
   const name = isCall ? String(message.params?.name ?? "") : message.method;
   const isBus = BUS_TOOLS.some((t) => t.name === name);
+  const isRoute = isCall && name === ROUTE_TOOL.name && !!env.GOOGLE_MAPS_API_KEY;
   const isLog = isCall && name === LOG_TOOL.name;
   let noted = message.params?.arguments;
   // The log doesn't repeat whom the owner looked up, so that nothing is left of someone who leaves.
@@ -216,7 +231,7 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
   });
 
   if (isLog && !(await getPerson(env.DB, person))?.owner) return fail(-32602, "This connector has no such tool.");
-  if (isCall && !isBus && !isLog) {
+  if (isCall && !isBus && !isLog && !isRoute) {
     // Only names on Google's own list go to Google.
     const known = env.GOOGLE_MAPS_API_KEY ? await mapsTools(env.GOOGLE_MAPS_API_KEY, trace, env.DB) : [];
     if (!known.some((t) => t.name === name)) return fail(-32602, "This connector has no such tool.");
@@ -235,18 +250,27 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
     return reply({
       protocolVersion: VERSIONS.includes(wanted) ? wanted : VERSIONS[0],
       capabilities: { tools: {} },
-      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.2.0" },
+      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.3.0" },
       instructions: INSTRUCTIONS,
     });
   }
   if (name === "tools/list") {
     const who = await getPerson(env.DB, person);
-    const maps = env.GOOGLE_MAPS_API_KEY && who?.maps ? await mapsTools(env.GOOGLE_MAPS_API_KEY, trace, env.DB) : [];
+    // Google's own compute_routes gives no steps, so ours takes its place.
+    const maps = env.GOOGLE_MAPS_API_KEY && who?.maps
+      ? [ROUTE_TOOL, ...(await mapsTools(env.GOOGLE_MAPS_API_KEY, trace, env.DB)).filter((t) => t.name !== ROUTE_TOOL.name).map(alongRoute)]
+      : [];
     return reply({ tools: [...BUS_TOOLS, ...maps, ...(who?.owner ? [LOG_TOOL] : [])] });
   }
   try {
     const args = message.params.arguments ?? {};
     if (isLog) return reply({ content: [{ type: "text", text: await readLog(env, args) }] });
+    if (isRoute) {
+      const { text, data, mode } = await directions(env.GOOGLE_MAPS_API_KEY!, trace, args);
+      if (mode === "DRIVE" && args.retrievalToken === true) data.retrievalToken = await routeToken(env.GOOGLE_MAPS_API_KEY!, trace, args);
+      const token = data.retrievalToken ? `\n\nretrievalToken for search_along_route, for 10 minutes: ${data.retrievalToken}` : "";
+      return reply({ content: [{ type: "text", text: text + token }], structuredContent: data });
+    }
     if (kind === "maps") {
       const answer = await callMaps(env.GOOGLE_MAPS_API_KEY!, trace, message.id, name, args);
       // Google can answer "all is well" to HTTP and still say no inside. Its answer is long, so look for that without reading it all.

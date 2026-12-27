@@ -1,9 +1,16 @@
 // Everything that talks to LTA DataMall. The account key is only ever sent to this host.
 import { row, rows } from "./db";
+import type { Trace } from "./log";
 import type { Db, Result, Statement } from "./store";
 
 const BASE = "https://datamall2.mytransport.sg/ltaodataservice";
 const MONTH = 30 * 24 * 3600_000;
+
+/** What is needed to ask LTA: the key, and where to note how it went. */
+export interface Lta {
+  LTA_ACCOUNT_KEY?: string;
+  TRACE: Trace;
+}
 
 /** A problem worth telling the person about, in words they can use. */
 export class ToolError extends Error {}
@@ -29,11 +36,12 @@ export interface Stop {
   metres?: number;
 }
 
-async function get(key: string | undefined, path: string): Promise<string> {
+async function get(env: Lta, path: string): Promise<string> {
+  const key = env.LTA_ACCOUNT_KEY;
   if (!key) throw new ToolError("Bus times are not available yet: the LTA key has not been added to this connector.");
   let res: Response;
   try {
-    res = await fetch(BASE + path, {
+    res = await env.TRACE.fetch(`lta ${path.split("?")[0].split("/").pop()}`, BASE + path, {
       headers: { AccountKey: key.trim(), accept: "application/json" },
       signal: AbortSignal.timeout(8000),
     });
@@ -68,8 +76,8 @@ function toArrival(bus: any, now: number): Arrival | null {
   };
 }
 
-export async function busArrivals(key: string | undefined, stop: string, service?: string): Promise<Service[]> {
-  const text = await get(key, `/v3/BusArrival?BusStopCode=${stop}${service ? `&ServiceNo=${service}` : ""}`);
+export async function busArrivals(env: Lta, stop: string, service?: string): Promise<Service[]> {
+  const text = await get(env, `/v3/BusArrival?BusStopCode=${stop}${service ? `&ServiceNo=${service}` : ""}`);
   let body: any;
   try {
     body = JSON.parse(text);
@@ -99,10 +107,10 @@ const SAVE_PAGE = `
   FROM (SELECT value AS v FROM json_each(?, '$.value')) WHERE true
   ON CONFLICT (code) DO UPDATE SET name = excluded.name, road = excluded.road, lat = excluded.lat, lng = excluded.lng, words = excluded.words`;
 
-export async function loadStops(key: string | undefined, db: { run(s: Statement[]): Promise<Result[]> }): Promise<void> {
+export async function loadStops(env: Lta, db: { run(s: Statement[]): Promise<Result[]> }): Promise<void> {
   // About 5,200 stops, 500 to a page. Four at a time, until a page comes back short.
   for (let first = 0, more = true; more && first < 20; first += 4) {
-    const pages = await Promise.all([0, 1, 2, 3].map((i) => get(key, `/BusStops?$skip=${(first + i) * 500}`)));
+    const pages = await Promise.all([0, 1, 2, 3].map((i) => get(env, `/BusStops?$skip=${(first + i) * 500}`)));
     let saved: { changes: number }[];
     try {
       saved = await db.run(pages.map((page) => [SAVE_PAGE, page]));
@@ -115,16 +123,17 @@ export async function loadStops(key: string | undefined, db: { run(s: Statement[
   await db.run([["INSERT OR REPLACE INTO meta VALUES ('stops', '', ?)", Date.now()]]);
 }
 
-async function ensureStops(key: string | undefined, db: Db, ctx: ExecutionContext) {
+async function ensureStops(env: Lta, db: Db, ctx: ExecutionContext) {
   const loaded = await row<{ at: number }>(db, "SELECT at FROM meta WHERE key = 'stops'");
   if (!loaded) {
-    const problem = await db.loadStops(key);
+    const { problem, made } = await db.loadStops(env.LTA_ACCOUNT_KEY);
+    env.TRACE.add(made);
     if (problem) throw new ToolError(problem);
-  } else if (loaded.at < Date.now() - MONTH) ctx.waitUntil(db.loadStops(key).catch(() => {})); // the old list still answers
+  } else if (loaded.at < Date.now() - MONTH) ctx.waitUntil(db.loadStops(env.LTA_ACCOUNT_KEY).then(() => {}, () => {})); // the old list still answers
 }
 
-export async function getStop(key: string | undefined, db: Db, ctx: ExecutionContext, code: string) {
-  await ensureStops(key, db, ctx);
+export async function getStop(env: Lta, db: Db, ctx: ExecutionContext, code: string) {
+  await ensureStops(env, db, ctx);
   return row<Stop>(db, "SELECT code, name, road, lat, lng FROM stops WHERE code = ?", code);
 }
 
@@ -137,12 +146,12 @@ const SHORT: Record<string, string> = {
 };
 
 export async function findStops(
-  key: string | undefined,
+  env: Lta,
   db: Db,
   ctx: ExecutionContext,
   q: { text?: string; lat?: number; lng?: number; limit: number },
 ): Promise<Stop[]> {
-  await ensureStops(key, db, ctx);
+  await ensureStops(env, db, ctx);
   const words = (q.text ?? "").toLowerCase().replace(/['’]/g, "").split(/[^a-z0-9]+/).filter(Boolean).slice(0, 8).map((w) => w.slice(0, 40)); // SQLite here takes 50 letters in a search
   const binds: (string | number)[] = [];
   const where = words.map((w) => {

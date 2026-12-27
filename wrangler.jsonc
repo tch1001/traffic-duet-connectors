@@ -10,5 +10,7 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Store"] }],
   // At most 20 tries a minute on the connect page from one address, or in the bot from one person.
   "ratelimits": [{ "name": "SIGN_IN_LIMIT", "namespace_id": "7183", "simple": { "limit": 20, "period": 60 } }],
+  // The connector keeps its own request log, with secrets taken out (src/log.ts). Cloudflare's would also hold whole
+  // addresses, with what the sign-in puts in them.
   "observability": { "enabled": false }
 }

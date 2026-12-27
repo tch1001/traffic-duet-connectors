@@ -1,6 +1,7 @@
 // Passes Google Maps look-ups on to Google's own Maps tools, with the owner's key.
 import { ToolError } from "./bus";
 import { row } from "./db";
+import type { Trace } from "./log";
 import type { Db } from "./store";
 
 const GOOGLE = "https://mapstools.googleapis.com/mcp";
@@ -10,10 +11,10 @@ export interface Tool {
   [field: string]: unknown;
 }
 
-async function ask(key: string, message: object): Promise<string> {
+async function ask(key: string, trace: Trace, message: { method: string; [field: string]: unknown }): Promise<string> {
   let res: Response;
   try {
-    res = await fetch(GOOGLE, {
+    res = await trace.fetch(`google ${message.method}`, GOOGLE, {
       method: "POST",
       headers: { "X-Goog-Api-Key": key.trim(), "content-type": "application/json", accept: "application/json, text/event-stream" },
       body: JSON.stringify(message),
@@ -32,11 +33,11 @@ async function ask(key: string, message: object): Promise<string> {
 }
 
 /** Google's list of tools, asked for once a day. */
-export async function mapsTools(key: string, db: Db): Promise<Tool[]> {
+export async function mapsTools(key: string, trace: Trace, db: Db): Promise<Tool[]> {
   const kept = await row<{ value: string; at: number }>(db, "SELECT value, at FROM meta WHERE key = 'maps_tools'");
   if (kept && kept.at > Date.now() - DAY) return JSON.parse(kept.value);
   try {
-    const tools = JSON.parse(await ask(key, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })).result.tools as Tool[];
+    const tools = JSON.parse(await ask(key, trace, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })).result.tools as Tool[];
     await db.run([["INSERT OR REPLACE INTO meta VALUES ('maps_tools', ?, ?)", JSON.stringify(tools), Date.now()]]);
     return tools;
   } catch {
@@ -45,5 +46,5 @@ export async function mapsTools(key: string, db: Db): Promise<Tool[]> {
 }
 
 /** Google's whole answer, passed on untouched. It carries the same id, so it is the answer to our caller too. */
-export const callMaps = (key: string, id: unknown, name: string, args: unknown) =>
-  ask(key, { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args ?? {} } });
+export const callMaps = (key: string, trace: Trace, id: unknown, name: string, args: unknown) =>
+  ask(key, trace, { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args ?? {} } });

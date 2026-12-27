@@ -1,7 +1,7 @@
 // Who may use the connector, and what they called and when.
 import type { Db, Row, Statement } from "./store";
 
-export type Kind = "bus" | "maps" | "connect";
+export type Kind = "bus" | "maps" | "connect" | "admin";
 export interface Person {
   id: number; // the Telegram user ID, which never changes. Names and handles can
   name: string;
@@ -9,6 +9,7 @@ export interface Person {
   status: "new" | "asked" | "in" | "out";
   owner: 0 | 1;
   maps: 0 | 1;
+  told: 0 | 1 | 2; // whether they were told that what they ask is recorded. 2: being told
 }
 
 export const FRIEND_DAILY = 300; // requests of any kind a friend can make in a day
@@ -68,9 +69,15 @@ export const toggleMaps = (db: Db, id: number) =>
 export const listPeople = (db: Db) =>
   rows<Person>(db, "SELECT * FROM people WHERE status IN ('in', 'asked') ORDER BY owner DESC, status, name LIMIT 60");
 
-/** Forget someone at their own request: their name, their usage and their codes. */
+export const markTold = (db: Db, id: number, told: 0 | 1 = 1) => changed(db, "UPDATE people SET told = ?2 WHERE id = ?1", id, told);
+/** True for one caller only, so that several requests at once send one notice. */
+export const claimTelling = (db: Db, id: number) => changed(db, "UPDATE people SET told = 2 WHERE id = ? AND told = 0 AND owner = 0 AND status IN ('in', 'asked')", id);
+
+/** Forget someone at their own request: their name, their usage, their codes and their part of the log. */
 export const forget = (db: Db, id: number) =>
   db.run([
+    ["DELETE FROM log WHERE person = ?1 OR about = ?1", id],
+    ["DELETE FROM log_days WHERE person = ?", id],
     ["DELETE FROM calls WHERE person = ?", id],
     ["DELETE FROM codes WHERE person = ?", id],
     ["DELETE FROM people WHERE id = ? AND owner = 0", id],
@@ -97,8 +104,12 @@ export async function newCode(db: Db, person: number): Promise<string> {
   return `${code.slice(0, 5)}-${code.slice(5)}`;
 }
 const VALID = "hash = ? AND expires > ? AND person IN (SELECT id FROM people WHERE status = 'in')";
-export const checkCode = async (db: Db, code: string) =>
-  (await row(db, `SELECT person FROM codes WHERE ${VALID}`, await hash(code), Date.now())) !== null;
+export const validCode = async (code: string): Promise<Statement> => [`SELECT person FROM codes WHERE ${VALID}`, await hash(code), Date.now()];
+export const checkCode = async (db: Db, code: string) => (await row(db, ...(await validCode(code)))) !== null;
+/** When their unused code runs out, or null if there is none. */
+export const codeUntil = async (db: Db, person: number) =>
+  (await row<{ expires: number }>(db, "SELECT expires FROM codes WHERE person = ? AND expires > ?", person, Date.now()))?.expires ?? null;
+export const cancelCode = (db: Db, person: number) => changed(db, "DELETE FROM codes WHERE person = ? AND expires > ?", person, Date.now());
 export const useCode = async (db: Db, code: string) =>
   (await row<{ person: number }>(db, `DELETE FROM codes WHERE ${VALID} RETURNING person`, await hash(code), Date.now()))?.person ?? null;
 
@@ -133,7 +144,7 @@ export const usage = (db: Db, person: number | null = null) =>
   rows<Usage>(
     db,
     `SELECT person, tool, sum(at >= ?1) AS day, count(*) AS week, max(at) AS last FROM calls
-     WHERE at >= ?1 - ${6 * DAY} AND kind <> 'connect' AND (?2 IS NULL OR person = ?2)
+     WHERE at >= ?1 - ${6 * DAY} AND kind IN ('bus', 'maps') AND (?2 IS NULL OR person = ?2)
      GROUP BY person, tool ORDER BY week DESC`,
     today(), person,
   );

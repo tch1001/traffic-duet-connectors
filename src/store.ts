@@ -3,6 +3,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { loadStops, ToolError } from "./bus";
 import { validCode } from "./db";
+import { Door, DOOR_TABLES } from "./door";
 import { Log, LOG_TABLES, sgStamp, Trace, type End, type Filter, type Start } from "./log";
 
 export type Value = string | number | null;
@@ -28,11 +29,13 @@ const TABLES = `
   CREATE TABLE IF NOT EXISTS stops (code TEXT PRIMARY KEY, name TEXT, road TEXT, lat REAL, lng REAL, words TEXT);
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT, at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS sign_ins (key TEXT PRIMARY KEY, value TEXT NOT NULL, metadata TEXT, expires INTEGER);
-  ${LOG_TABLES}`;
+  ${LOG_TABLES}
+  ${DOOR_TABLES}`;
 
 export class Store extends DurableObject {
   private sql = this.ctx.storage.sql;
-  private log = new Log(this.ctx.storage, this.env as object, async (text) => this.one(await validCode(text)).rows.length > 0);
+  private door = new Door((...s) => this.one(s).rows, (work) => this.ctx.storage.transactionSync(work));
+  private log = new Log(this.ctx.storage, this.env as object, async (text) => this.one(await validCode(text)).rows.length > 0, (word) => this.door.isPassword(word));
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env as never);
@@ -49,7 +52,9 @@ export class Store extends DurableObject {
       ["DELETE FROM calls WHERE at < ?", now - KEEP_DAYS * DAY],
       ["DELETE FROM codes WHERE expires < ?", now],
       ["DELETE FROM sign_ins WHERE expires < ?", now],
-      ["DELETE FROM people WHERE status IN ('new', 'out') AND asked_at < ?", now - KEEP_DAYS * DAY],
+      // Someone who was removed stays on the list, or the password would let them back in.
+      ["DELETE FROM people WHERE status = 'new' AND asked_at < ?", now - KEEP_DAYS * DAY],
+      this.door.tidy(now),
       ["INSERT OR REPLACE INTO meta VALUES ('tidied', '', ?)", now],
     ]);
   }
@@ -74,6 +79,30 @@ export class Store extends DurableObject {
       if (e instanceof ToolError) return { problem: e.message, made: trace.made };
       throw e;
     }
+  }
+
+  // ---- the password and the invite link
+
+  doorState() {
+    return this.door.state();
+  }
+  setPassword(password: string) {
+    return this.door.setPassword(password);
+  }
+  clearPassword() {
+    return this.door.clearPassword();
+  }
+  newLink() {
+    return this.door.newLink();
+  }
+  clearLink() {
+    return this.door.clearLink();
+  }
+  enterByLink(person: number, code: string) {
+    return this.door.enterByLink(person, code);
+  }
+  enterByPassword(person: number, guess: string) {
+    return this.door.enterByPassword(person, guess);
   }
 
   // ---- the request log

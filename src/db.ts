@@ -6,7 +6,7 @@ export interface Person {
   id: number; // the Telegram user ID, which never changes. Names and handles can
   name: string;
   handle: string | null;
-  status: "new" | "asked" | "in" | "out";
+  status: "new" | "asked" | "in" | "out"; // asked: from before there was a password
   owner: 0 | 1;
   maps: 0 | 1;
   told: 0 | 1 | 2; // whether they were told that what they ask is recorded. 2: being told
@@ -43,16 +43,6 @@ export const claimOwner = (db: Db, id: number) =>
     id,
   );
 
-/** True when this is a new request. At most 20 can wait, and a refused person can ask again after a day. */
-export const askAccess = (db: Db, id: number) =>
-  changed(
-    db,
-    `UPDATE people SET status = 'asked', asked_at = ?2
-     WHERE id = ?1 AND (status = 'new' OR (status = 'out' AND asked_at < ?2 - ${DAY}))
-       AND (SELECT count(*) FROM people WHERE status = 'asked') < 20`,
-    id, Date.now(),
-  );
-
 export const setStatus = async (db: Db, id: number, status: "in" | "out") => {
   const [done] = await db.run([
     [
@@ -73,6 +63,9 @@ export const markTold = (db: Db, id: number, told: 0 | 1 = 1) => changed(db, "UP
 /** True for one caller only, so that several requests at once send one notice. */
 export const claimTelling = (db: Db, id: number) => changed(db, "UPDATE people SET told = 2 WHERE id = ? AND told = 0 AND owner = 0 AND status IN ('in', 'asked')", id);
 
+/** Those the owner removed or refused. The password and the link don't work for them. */
+export const listRemoved = (db: Db) => rows<Person>(db, "SELECT * FROM people WHERE status = 'out' ORDER BY asked_at DESC LIMIT 20");
+
 /** Forget someone at their own request: their name, their usage, their codes and their part of the log. */
 export const forget = (db: Db, id: number) =>
   db.run([
@@ -80,7 +73,8 @@ export const forget = (db: Db, id: number) =>
     ["DELETE FROM log_days WHERE person = ?", id],
     ["DELETE FROM calls WHERE person = ?", id],
     ["DELETE FROM codes WHERE person = ?", id],
-    ["DELETE FROM people WHERE id = ? AND owner = 0", id],
+    ["DELETE FROM people WHERE id = ? AND owner = 0 AND status <> 'out'", id],
+    ["UPDATE people SET name = 'Removed', handle = NULL WHERE id = ? AND status = 'out'", id], // their ID stays, so that they stay out
   ]);
 
 // ---- connect codes: used once, good for a day, and stored only as a hash

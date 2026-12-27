@@ -1,13 +1,19 @@
-// The Telegram bot: people ask for access here, and the owner lets them in, removes them and sees what they do.
+// The Telegram bot: people get in here with the password or the invite link, and the owner sees what they do and can remove them.
 import {
-  askAccess, cancelCode, claimOwner, claimTelling, codeUntil, forget, FRIEND_DAILY, getOwner, getPerson, listPeople, markTold, newCode, seen, setStatus,
+  cancelCode, claimOwner, claimTelling, codeUntil, forget, FRIEND_DAILY, getOwner, getPerson, listPeople, listRemoved, markTold, newCode, seen, setStatus,
   toggleMaps, usage, type Person, type Usage,
 } from "./db";
+import type { Entered } from "./door";
 import type { Env } from "./index";
 import { LOG_DAYS, sgStamp, type Entry } from "./log";
 
 type Buttons = { text: string; callback_data?: string; url?: string }[][];
 
+const botName = async (env: Env) => {
+  const res = await env.TRACE.fetch("telegram getMe", `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getMe`, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+  const name = ((await res?.json().catch(() => null)) as { result?: { username?: string } } | null)?.result?.username;
+  return name && /^\w+$/.test(name) ? name : null;
+};
 async function tg(env: Env, method: string, body: object): Promise<boolean> {
   const res = await env.TRACE.fetch(`telegram ${method}`, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
     method: "POST",
@@ -121,7 +127,7 @@ async function signOut(env: Env, id: number) {
   for (const grant of await signIns(env, id)) await env.OAUTH_PROVIDER.revokeGrant(grant.id, String(id));
 }
 
-/** What is recorded, in the words people see before they ask for access. */
+/** What is recorded, in the words people see before they get in. */
 const recorded = (boss: string) =>
   `What ${boss} can see: your Telegram name, handle and ID, what you write to this bot, and everything you ask through this connector: ` +
   `when, with which tool, and what you searched for, such as bus stops, places and routes. ${boss} may read it with an AI assistant to find ` +
@@ -142,23 +148,10 @@ async function onButton(env: Env, origin: string, query: any, me: Person) {
   let note = "";
   env.TRACE.begin("button", action, { person: me.id, args: data, about: me.owner && id && id !== me.id ? id : null });
 
-  if (action === "ask") {
-    // This button hangs under the older text, which said that searches were not recorded.
-    await tg(env, "answerCallbackQuery", { callback_query_id: query.id, text: "Please read this first." });
+  if (action === "ask" || action === "ask2") {
+    // These buttons hang under older texts, from before there was a password.
+    await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
     return about(env, me);
-  }
-  if (action === "ask2") {
-    const owner = await getOwner(env.DB);
-    if (!owner) note = "This bot has no owner yet.";
-    else if (await askAccess(env.DB, me.id)) {
-      const [text, buttons] = await card(env, { ...me, status: "asked" });
-      await say(env, owner.id, text, buttons);
-      note = "Sent. You'll get a message here when there is an answer.";
-    } else note = me.status === "in" ? "You already have access. Send /code." : me.status === "asked" ? "Your request is waiting." : "You can't ask right now. Try again tomorrow.";
-    if (!note.startsWith("Sent")) env.TRACE.refuse(note);
-    await tg(env, "answerCallbackQuery", { callback_query_id: query.id, text: note });
-    await say(env, me.id, note);
-    return;
   }
 
   // Everything below is the owner's alone.
@@ -166,6 +159,13 @@ async function onButton(env: Env, origin: string, query: any, me: Person) {
   if (me.owner && (action === "log" || action === "bad") && Number.isSafeInteger(id)) {
     await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
     return sendLog(env, me.id, id, action === "bad", Number(before) || undefined);
+  }
+  if (me.owner && (action === "pw" || action === "link")) {
+    if (action === "pw") await env.DB.clearPassword();
+    else if (target === "new") await env.DB.newLink();
+    else await env.DB.clearLink();
+    await tg(env, "answerCallbackQuery", { callback_query_id: query.id, text: target === "new" ? "Made. Any older link has stopped working." : "Turned off." });
+    return action === "pw" ? passwordCard(env, me) : linkCard(env, me);
   }
   const person = me.owner && Number.isSafeInteger(id) ? await getPerson(env.DB, id) : null;
   if (person && action === "in") {
@@ -203,33 +203,100 @@ async function onButton(env: Env, origin: string, query: any, me: Person) {
   }
 }
 
+const PUBLIC = new Set(["start", "code", "usage", "leave", "help", "password"]);
 const OWNER_COMMANDS: [string, string][] = [
   ["people", "Who has access: usage, codes, sign-ins"],
   ["usage", "What everyone used"],
   ["log", "Everyone's latest requests"],
   ["problems", "What failed or was refused"],
+  ["password", "Set, change or turn off the password for friends"],
+  ["invite", "The link that lets a friend straight in"],
   ["code", "Connect your own Claude"],
   ["tell", "ID message: write to someone through the bot"],
 ];
-/** What the owner can do, as a message and in Telegram's own menu, which only they see. */
+/** Telegram's own menu: the owner's, which only they see, and everyone else's. */
+async function menus(env: Env, me: Person) {
+  const list = (commands: [string, string][]) => commands.map(([command, description]) => ({ command, description }));
+  await tg(env, "setMyCommands", { commands: list(OWNER_COMMANDS), scope: { type: "chat", chat_id: me.id } });
+  await tg(env, "setMyCommands", {
+    commands: list([["start", "What this is, and getting in"], ["code", "Connect Claude"], ["usage", "What you used"], ["leave", "End your access and delete your data"]]),
+  });
+}
+/** What the owner can do. */
 async function ownerHelp(env: Env, me: Person, first = "") {
   await say(env, me.id, `${first}${OWNER_COMMANDS.map(([command, what]) => (command === "tell" ? "/tell ID message: write to someone through the bot" : `/${command}: ${what}`)).join("\n")}\n\n` +
     `Your own Claude can read the log too: ask it to look into a problem with this connector.`);
-  await tg(env, "setMyCommands", {
-    commands: OWNER_COMMANDS.map(([command, description]) => ({ command, description })), scope: { type: "chat", chat_id: me.id },
-  });
+  await menus(env, me);
 }
 
-async function onMessage(env: Env, origin: string, text: string, me: Person) {
+async function passwordCard(env: Env, me: Person, first = "") {
+  const { password } = await env.DB.doorState();
+  await say(
+    env, me.id,
+    `${first}${password
+      ? `A password is set, since ${sgStamp(password).slice(0, 16)}. Friends open this bot, type it, and are in. It can't be shown here.\n\nTo change it: /password newpassword\nPeople who are already in stay in.`
+      : "No password is set, so nobody can get in with one.\n\nTo set one: /password yourpassword"}\n\nAnyone who knows the password can get in, and you hear about each one.`,
+    password ? [[{ text: "Turn the password off", callback_data: "pw:off" }]] : undefined,
+  );
+}
+async function linkCard(env: Env, me: Person) {
+  const { link } = await env.DB.doorState();
+  const name = link && (await botName(env));
+  if (link && !name) return void (await say(env, me.id, "Telegram did not answer. Send /invite again in a moment."));
+  await say(
+    env, me.id,
+    link
+      ? `Your invite link. A friend opens it, presses Start, and is in, without typing the password:\n\nhttps://t.me/${name}?start=${link}\n\nAnyone who gets hold of it can use it too. You hear about each one, and you can replace it at any time.`
+      : "There is no invite link. With one, a friend opens it, presses Start, and is in, without typing the password.",
+    [[{ text: link ? "Replace the link" : "Make a link", callback_data: "link:new" }, ...(link ? [{ text: "Turn it off", callback_data: "link:off" }] : [])]],
+  );
+}
+
+/** What happens at the door, for the password and the link alike. */
+async function welcome(env: Env, origin: string, me: Person, how: "password" | "invite link", came: Entered) {
+  const owner = await getOwner(env.DB);
+  const boss = owner?.name ?? "the owner";
+  if (came.result === "in") {
+    // With the link this is the first they read, so what is recorded comes before their code.
+    const sent = await sendCode(env, origin, me.id, me.told === 1 ? "You're in. To connect Claude:" : `You're in.\n\n${recorded(boss)}\n\nTo connect Claude:`);
+    if (sent && me.told !== 1) await markTold(env.DB, me.id);
+    if (owner) {
+      const [text, buttons] = await card(env, (await getPerson(env.DB, me.id))!);
+      await say(env, owner.id, `New: joined with the ${how}.\n\n${text}`, buttons);
+    }
+    return;
+  }
+  if (came.result === "already") return void (await say(env, me.id, "You already have access. Send /code to connect Claude."));
+  env.TRACE.refuse({ blocked: "They were removed", closed: `No such ${how}`, full: "As many people as fit are in", wrong: "Wrong password", locked: "Too many wrong passwords from them today", paused: "Too many wrong passwords from everyone today" }[came.result]);
+  if (came.result === "paused" && came.first && owner) {
+    await say(env, owner.id, "There were 50 wrong passwords today, so nobody can get in with the password until midnight. The invite link still works. Someone may be guessing: /problems shows who, and /password sets a longer one.");
+  }
+  if (came.result === "full" && owner) await say(env, owner.id, `${label(me)} had the right ${how}, but 50 people are in, which is the most. Remove someone in /people first.`);
+  const words: Record<Exclude<Entered["result"], "in" | "already">, string> = {
+    blocked: `You can't join this bot. If you think that's wrong, ask ${boss}.`,
+    closed: how === "password" ? "Nobody new can get in with a password right now." : `This invite link no longer works. Ask ${boss} for a new one, or type the password if you have it.`,
+    full: `There is no room for more people right now. ${boss} has been told.`,
+    wrong: `That's not the password. ${came.result === "wrong" && came.left ? `You can try ${came.left} more ${came.left === 1 ? "time" : "times"} today.` : "That was your last try today."}`,
+    locked: "That's too many wrong passwords. Try again tomorrow.",
+    paused: "The password can't be used right now. Try again tomorrow.",
+  };
+  await say(env, me.id, words[came.result]);
+}
+
+async function onMessage(env: Env, origin: string, text: string, me: Person, messageId: number) {
   const [, command = "", rest = ""] = /^\/(\w+)(?:@\w+)?\s*([\s\S]*)$/.exec(text) ?? [];
   const about_ = command === "tell" && me.owner ? Number(/^\d+/.exec(rest)?.[0]) || null : null;
-  env.TRACE.begin("message", command ? `/${command}` : "text", {
-    person: me.id, args: command === "start" ? rest && "[hidden]" : command ? rest || null : text, about: about_,
+  // Whatever someone types who isn't in yet may be a try at the password, so it never reaches the log.
+  const outside = me.status !== "in";
+  const guess = outside && (command === "password" ? rest.trim() : command ? "" : text.trim());
+  env.TRACE.begin("message", guess && !/\s/.test(guess) ? "a try at the password" : command && (!outside || PUBLIC.has(command)) ? `/${command}` : command ? "/other" : "text", {
+    person: me.id, args: outside ? null : command === "start" || (command === "password" && rest !== "off") ? rest && "[hidden]" : command ? rest || null : text, about: about_,
   });
+  const wipe = () => tg(env, "deleteMessage", { chat_id: me.id, message_id: messageId }); // so the password doesn't stay in the chat
 
   if (command === "start" && rest && same(rest.trim(), await derive(env, "owner"))) {
     if (await claimOwner(env.DB, me.id)) {
-      await ownerHelp(env, me, "This bot is yours now. When someone asks for access, you decide here.\n\n");
+      await ownerHelp(env, me, "This bot is yours now. Nobody else can get in until you set a password or make an invite link:\n\n");
       await sendCode(env, origin, me.id, "To connect your own Claude:");
     } else {
       if (!me.owner) env.TRACE.refuse("Someone else used the owner link");
@@ -237,11 +304,36 @@ async function onMessage(env: Env, origin: string, text: string, me: Person) {
     }
     return;
   }
+  if (command === "start" && /^[0-9a-f]{40}$/.test(rest.trim()) && (await getOwner(env.DB))) {
+    return welcome(env, origin, me, "invite link", await env.DB.enterByLink(me.id, rest.trim()));
+  }
+  if (command === "password" && me.owner) {
+    if (!rest) await passwordCard(env, me);
+    else if (rest.trim().toLowerCase() === "off") {
+      await env.DB.clearPassword();
+      await passwordCard(env, me, "Turned off.\n\n");
+    } else {
+      const gone = await wipe();
+      const problem = await env.DB.setPassword(rest);
+      const weak = rest.trim().length < 10 ? "It is short, so it could be guessed: a longer one is safer.\n\n" : "";
+      if (problem) {
+        env.TRACE.refuse(problem);
+        await say(env, me.id, `Not changed. ${problem}`);
+      } else await passwordCard(env, me, `Done.${gone ? " I deleted your message, so the password isn't left in this chat." : " Please delete your message yourself, so the password isn't left in this chat."}\n${weak || "\n"}`);
+    }
+    return menus(env, me);
+  }
+  if (command === "invite" && me.owner) {
+    await linkCard(env, me);
+    return menus(env, me);
+  }
   if (command === "code" && me.status === "in") return sendCode(env, origin, me.id, "To connect Claude:");
   if (me.owner) {
     if (command === "people") {
       const people = await listPeople(env.DB);
-      const buttons = people.map((p) => [{ text: `${p.status === "asked" ? "Waiting: " : ""}${label(p)}`.slice(0, 60), callback_data: `show:${p.id}` }]);
+      const buttons = [...people, ...(await listRemoved(env.DB))].map((p) => [
+        { text: `${p.status === "asked" ? "Waiting: " : p.status === "out" ? "Removed: " : ""}${label(p)}`.slice(0, 60), callback_data: `show:${p.id}` },
+      ]);
       await say(env, me.id, `${people.length - 1 || "No"} other${people.length === 2 ? " person" : " people"}. Tap a name for their usage and settings.`, buttons);
     } else if (command === "usage") {
       const rows = await usage(env.DB);
@@ -268,7 +360,14 @@ async function onMessage(env: Env, origin: string, text: string, me: Person) {
     if (me.status === "in") await signOut(env, me.id);
     await env.TRACE.noted(); // so that this request goes as well
     await forget(env.DB, me.id);
+    if (me.status === "out") return void (await say(env, me.id, "Your name, your usage and what was recorded of your requests have been deleted here. Only your Telegram ID is kept, because you were removed."));
     return void (await say(env, me.id, "Your access has ended. Your name, your usage and what was recorded of your requests have been deleted here."));
+  }
+  if (guess && (await getOwner(env.DB))) {
+    // Several words are a question, not a password. Nothing is said about them, and they don't count as a try.
+    if (/\s/.test(guess) || guess.length > 64) return about(env, me);
+    await wipe();
+    return welcome(env, origin, me, "password", await env.DB.enterByPassword(me.id, guess));
   }
   return about(env, me);
 }
@@ -279,10 +378,14 @@ async function about(env: Env, me: Person) {
   const text =
     `This connects Claude to live Singapore bus times and Google Maps.\n\n${recorded(owner.name)}\n\n` +
     `Bus data is from LTA DataMall, under the Singapore Open Data Licence: https://data.gov.sg/open-data-licence`;
-  const sent =
-    me.status === "in" ? await say(env, me.id, `${text}\n\n/code: connect Claude\n/usage: what you used`)
-    : me.status === "asked" ? await say(env, me.id, `Your request is waiting for ${owner.name}.\n\n${text}`)
-    : await say(env, me.id, text, [[{ text: "Ask for access", callback_data: "ask2" }]]);
+  const { password, link } = await env.DB.doorState();
+  const door =
+    me.status === "in" ? "/code: connect Claude\n/usage: what you used"
+    : me.status === "out" ? "You can't join this bot."
+    : password ? `To get in, type the password that ${owner.name} gave you.`
+    : link ? `To get in, open the invite link that ${owner.name} gave you.`
+    : "Nobody new can get in right now.";
+  const sent = await say(env, me.id, `${text}\n\n${door}`);
   if (sent && me.told !== 1) await markTold(env.DB, me.id);
 }
 
@@ -313,7 +416,7 @@ export async function handleTelegram(request: Request, env: Env): Promise<Respon
   const me = await seen(env.DB, from.id, name, handle);
   const origin = new URL(request.url).origin;
   if (update.callback_query) await onButton(env, origin, update.callback_query, me);
-  else if (typeof update.message.text === "string") await onMessage(env, origin, update.message.text, me);
+  else if (typeof update.message.text === "string") await onMessage(env, origin, update.message.text, me, update.message.message_id);
   else env.TRACE.begin("message", "not text, so not answered", { person: me.id });
   return new Response();
 }

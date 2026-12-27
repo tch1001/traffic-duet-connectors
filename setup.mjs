@@ -89,7 +89,7 @@ if (token) {
   await telegram("setWebhook", { url: `${url}/telegram`, secret_token: derive("webhook"), allowed_updates: ["message", "callback_query"] });
   await telegram("setMyCommands", {
     commands: [
-      { command: "start", description: "What this is, and asking for access" },
+      { command: "start", description: "What this is, and getting in" },
       { command: "code", description: "Connect Claude" },
       { command: "usage", description: "What was used" },
       { command: "leave", description: "End your access and delete your data" },

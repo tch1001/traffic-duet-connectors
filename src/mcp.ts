@@ -235,7 +235,7 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
     return reply({
       protocolVersion: VERSIONS.includes(wanted) ? wanted : VERSIONS[0],
       capabilities: { tools: {} },
-      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.1.0" },
+      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.2.0" },
       instructions: INSTRUCTIONS,
     });
   }

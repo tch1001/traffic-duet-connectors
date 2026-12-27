@@ -78,7 +78,8 @@ const start = (bindings, more = {}, tries = 1000) => new Miniflare(convertV4Mini
     if (url.host === "mapstools.googleapis.com") return fakeGoogle(request);
     if (url.host === "api.telegram.org") {
       assert.ok(url.pathname.startsWith(`/bot${KEYS.TELEGRAM_BOT_TOKEN}/`));
-      const body = await request.json();
+      const body = await request.json().catch(() => ({}));
+      if (url.pathname.endsWith("/getMe")) return MfResponse.json({ ok: true, result: { username: "sample_bot" } });
       if (body.chat_id === blocked) return MfResponse.json({ ok: false, description: "Forbidden: bot was blocked by the user" }, { status: 403 });
       sent.push({ method: url.pathname.split("/").pop(), ...body });
       return MfResponse.json({ ok: true, result: {} });
@@ -151,6 +152,17 @@ async function connect(access) {
 const call = (client, name, args) => client.callTool({ name, arguments: args });
 const rpc = (access, method, params = {}) => send("/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${access}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
 
+const db = async () => (await mf.getDurableObjectNamespace("STORE")).getByName("main");
+/** The log once everything in it has finished: entries are completed just after each answer. */
+async function log(filter = {}) {
+  for (let i = 0; ; i++) {
+    const { entries, ...rest } = await (await db()).logRead({ limit: 100, ...filter });
+    if (i > 40 || !entries.some((e) => e.outcome === "still running")) return { entries, ...rest };
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+const latest = async (filter) => (await log(filter)).entries[0];
+
 let owner, priya, priyaTokens;
 
 test("nobody gets in without signing in", async () => {
@@ -175,6 +187,7 @@ test("a stranger who finds the bot first can't become its owner", async () => {
   assert.match((await writes(PRIYA, "/start"))[0].text, /no owner yet/);
   assert.match((await writes(PRIYA, `/start ${"0".repeat(48)}`))[0].text, /no owner yet/);
   assert.match((await taps(PRIYA, "ask2")).at(-1).text, /no owner yet/);
+  assert.match((await writes(PRIYA, "/password sample-pass9"))[0].text, /no owner yet/);
   assert.deepEqual(await (await hook({ setup: true })).json(), { owner: false, keys: { lta: true, maps: true } });
   const hello = await writes(OWNER, `/start ${derive("owner")}`);
   assert.match(hello[0].text, /yours now/);
@@ -182,25 +195,121 @@ test("a stranger who finds the bot first can't become its owner", async () => {
   assert.match((await writes(PRIYA, `/start ${derive("owner")}`))[0].text, /already has an owner/);
 });
 
-test("a friend asks, waits, and gets in only when the owner says so", async () => {
+const PASSWORD = "Sample-Pass9";
+const guessed = async (from, text) => (await writes(from, text)).filter((m) => m.method === "sendMessage" && m.chat_id === from.id).at(-1).text;
+
+test("with no password and no link, nobody new gets in", async () => {
+  assert.match((await writes(PRIYA, "/start"))[0].text, /Nobody new can get in right now/);
+  assert.match(await guessed(PRIYA, "letmein"), /Nobody new can get in with a password/);
+  assert.match(await guessed(PRIYA, `/start ${"a".repeat(40)}`), /no longer works/);
+  for (const data of ["ask", "ask2"]) assert.equal((await taps(PRIYA, data)).filter((m) => m.chat_id === OWNER.id).length, 0, "the old button asks nobody");
+  assert.equal(codeIn(await writes(PRIYA, "/code")), undefined);
+});
+
+test("the owner sets a password, and a friend who types it gets straight in", async () => {
+  for (const [bad, why] of [["abc", /Too short/], ["two words", /one word/], ['quote"quote', /one word/], ["x".repeat(70), /Too long/]]) {
+    assert.match((await writes(OWNER, `/password ${bad}`)).find((m) => m.text).text, why);
+  }
+  assert.match((await writes(OWNER, "/password"))[0].text, /No password is set/);
+  const set = await writes(OWNER, `/password ${PASSWORD}`);
+  assert.deepEqual(set.find((m) => m.method === "deleteMessage"), { method: "deleteMessage", chat_id: 100, message_id: 1 });
+  assert.match(set.find((m) => m.text).text, /^Done\. I deleted your message/);
+  assert.ok(!JSON.stringify(set).toLowerCase().includes(PASSWORD.toLowerCase()));
+  assert.ok(set.some((m) => m.method === "setMyCommands" && m.scope?.chat_id === 100 && m.commands.some((c) => c.command === "invite")));
+
   const about = (await writes(PRIYA, "/start"))[0];
   assert.match(about.text, /Owner can see: your Telegram name, handle and ID, what you write to this bot, and everything you ask.*what you searched for, such as bus stops, places and routes.*AI assistant.*deleted after 14 days/);
-  assert.equal(about.reply_markup.inline_keyboard[0][0].callback_data, "ask2");
-  const asked = await taps(PRIYA, "ask2");
-  const request = asked.find((m) => m.chat_id === OWNER.id);
-  assert.match(request.text, /Priya \(@priya_sample\)\nTelegram ID 200/);
-  assert.equal(codeIn(asked), undefined);
-  assert.equal((await taps(PRIYA, "ask2")).filter((m) => m.chat_id === OWNER.id).length, 0, "asking twice does not write to the owner twice");
-  assert.equal(codeIn(await writes(PRIYA, "/code")), undefined, "no code while waiting");
-
-  for (const data of ["in:200", "maps:200", "out:100", "show:100", "log:0", "bad:0", "code:200", "nocode:100", "signout:100"]) await taps(PRIYA, data); // a friend can't press the owner's buttons
+  assert.match(about.text, /type the password that Owner gave you/);
+  assert.match(await guessed(PRIYA, "sample-pass8"), /not the password\. You can try 4 more times today/);
+  assert.match((await writes(PRIYA, "what is this for?"))[0].text, /type the password/, "a question is not a try");
+  for (const data of ["in:200", "maps:200", "out:100", "show:100", "log:0", "bad:0", "code:200", "nocode:100", "signout:100", "pw:off", "link:new"]) await taps(PRIYA, data); // a friend can't press the owner's buttons
+  await writes(PRIYA, "/invite");
   assert.equal(codeIn(await writes(PRIYA, "/code")), undefined);
 
-  const yes = await taps(OWNER, "in:200");
-  const theirs = yes.find((m) => m.chat_id === PRIYA.id);
-  assert.match(theirs.text, /You're in/);
+  const yes = await writes(PRIYA, ` ${PASSWORD.toUpperCase()} `);
+  assert.ok(yes.some((m) => m.method === "deleteMessage" && m.chat_id === 200));
+  assert.match(yes.find((m) => m.chat_id === 200 && m.text).text, /^You're in\. To connect Claude/);
+  const news = yes.find((m) => m.chat_id === OWNER.id);
+  assert.match(news.text, /^New: joined with the password\.\n\nPriya \(@priya_sample\)\nTelegram ID 200/);
+  assert.ok(button(news, "out:200") && button(news, "https://t.me/priya_sample"));
+  assert.ok(!JSON.stringify(yes).toLowerCase().includes(PASSWORD.toLowerCase()));
   priyaTokens = await signIn(codeIn(yes));
   priya = await connect(priyaTokens.access_token);
+});
+
+test("the invite link lets a friend in without the password, until it is replaced", async () => {
+  const linkIn = (messages) => /https:\/\/t\.me\/sample_bot\?start=([0-9a-f]{40})\n/.exec(messages.find((m) => m.method === "sendMessage")?.text ?? "")?.[1];
+  assert.match((await writes(OWNER, "/invite"))[0].text, /There is no invite link/);
+  const first = linkIn(await taps(OWNER, "link:new"));
+  const second = linkIn(await taps(OWNER, "link:new"));
+  assert.ok(first && second && first !== second);
+  assert.equal(linkIn(await writes(OWNER, "/invite")), second, "it can be looked up again");
+  const LEE = { id: 500, first_name: "Lee" };
+  assert.match(await guessed(LEE, `/start ${first}`), /no longer works/);
+  const came = await writes(LEE, `/start ${second}`);
+  assert.match(came.find((m) => m.chat_id === 500).text, /^You're in\.\n\nWhat Owner can see:[\s\S]*To connect Claude:/, "told what is recorded before anything else");
+  assert.match(came.find((m) => m.chat_id === 100).text, /joined with the invite link/);
+  assert.match(await guessed(LEE, `/start ${second}`), /already have access/);
+  await taps(OWNER, "out:500");
+  assert.match(await guessed(LEE, `/start ${second}`), /can't join/, "a removed person can't come back with the link");
+  assert.match(await guessed(LEE, PASSWORD), /can't join/, "or the password");
+  await writes(LEE, "/leave");
+  assert.match(await guessed(LEE, PASSWORD), /can't join/, "or by leaving first");
+  assert.ok(button((await writes(OWNER, "/people"))[0], "show:500"), "the owner can still find them");
+  assert.ok(codeIn(await taps(OWNER, "in:500")), "and let them back in");
+  await writes(LEE, "/leave");
+  await taps(OWNER, "link:off");
+  assert.match(await guessed({ id: 501, first_name: "Mei" }, `/start ${second}`), /no longer works/);
+});
+
+test("guessing the password is stopped, per person and for everyone together", async () => {
+  const guesser = (id) => ({ id, first_name: "Guess" });
+  for (let i = 4; i > 0; i--) assert.match(await guessed(guesser(600), `wrong${i}`), new RegExp(`try ${i} more time`));
+  assert.match(await guessed(guesser(600), "wrong0"), /last try/);
+  assert.match(await guessed(guesser(600), PASSWORD), /too many wrong/, "even the right one, now");
+  await writes(guesser(600), "/leave");
+  assert.match(await guessed(guesser(600), PASSWORD), /too many wrong/, "leaving gives no new tries");
+  const many = await Promise.all(Array.from({ length: 12 }, (_, i) => hook({ update_id: 1, message: { message_id: 1, from: guesser(601), chat: { id: 601, type: "private" }, text: `at-once${i}` } })));
+  assert.equal(many.length, 12);
+  assert.equal((await (await db()).run([["SELECT n FROM guesses WHERE person = 601"]]))[0].rows[0].n, 5, "many at once don't get past the limit");
+  let alerts = 0;
+  for (let id = 610; id < 622; id++) for (let i = 0; i < 4; i++) alerts += (await writes(guesser(id), `wrong${i}`)).filter((m) => m.chat_id === 100).length;
+  assert.equal(alerts, 1, "the owner hears once");
+  assert.match(await guessed(guesser(630), PASSWORD), /can't be used right now/);
+  await writes(OWNER, `/password ${PASSWORD}`); // setting it again starts the count again
+  assert.match(await guessed(guesser(630), PASSWORD), /You're in/);
+  await writes(guesser(630), "/leave");
+  assert.match(await guessed(guesser(630), PASSWORD), /You're in/, "who left by themselves can come back");
+  await writes(guesser(630), "/leave");
+});
+
+test("the password can be changed or turned off, and those inside stay in", async () => {
+  await writes(OWNER, "/password another-one-2");
+  assert.match(await guessed({ id: 640, first_name: "Ann" }, PASSWORD), /not the password/);
+  assert.equal((await rpc(priyaTokens.access_token, "ping")).status, 200);
+  await taps(OWNER, "pw:off");
+  assert.match(await guessed({ id: 640, first_name: "Ann" }, "another-one-2"), /Nobody new can get in/);
+  await writes(OWNER, `/password ${PASSWORD}`);
+});
+
+test("neither the password, nor a wrong guess, nor the link gets into the log or the database", async () => {
+  await writes(PRIYA, "the old word is Later-Word77 ok"); // before it is the password
+  assert.match((await latest({ person: 200 })).args, /Later-Word77/);
+  await writes(OWNER, "/password later-word77");
+  const { link } = await (await db()).doorState().then(async (d) => (d.link ? d : (await (await db()).newLink(), (await db()).doorState())));
+  for (const text of ["it is Later-Word77.", "\"later-word77\"!!", "*later-word77*", "what about later-word77?!", "(later-word77)", "pw=LATER-WORD77", `t.me/x?start=${link}`]) {
+    await writes(PRIYA, text);
+    await call(priya, "find_bus_stops", { text });
+  }
+  await writes({ id: 650, first_name: "Bo" }, "my-secret-guess");
+  await writes({ id: 650, first_name: "Bo" }, "/password my-secret-guess");
+  await log();
+  const store = await db();
+  const everything = JSON.stringify((await store.run([["SELECT * FROM log"], ["SELECT * FROM people"], ["SELECT * FROM guesses"], ["SELECT * FROM meta WHERE key = 'password'"]])).map((r) => r.rows)).toLowerCase();
+  for (const secret of ["later-word77", "sample-pass", "my-secret-guess", "letmein", "wrong1", link]) assert.ok(!everything.includes(secret), secret);
+  assert.equal((await latest({ person: 650 })).action, "a try at the password");
+  assert.match((await call(owner, "connector_logs", { person: "650" })).content[0].text, /Wrong password/);
+  await writes(OWNER, `/password ${PASSWORD}`);
 });
 
 test("codes work once, only the newest, and not when wrong", async () => {
@@ -293,17 +402,6 @@ test("the owner sees who used what, and the usage counts hold no searches", asyn
 });
 
 // ---- the request log
-
-const db = async () => (await mf.getDurableObjectNamespace("STORE")).getByName("main");
-/** The log once everything in it has finished: entries are completed just after each answer. */
-async function log(filter = {}) {
-  for (let i = 0; ; i++) {
-    const { entries, ...rest } = await (await db()).logRead({ limit: 100, ...filter });
-    if (i > 40 || !entries.some((e) => e.outcome === "still running")) return { entries, ...rest };
-    await new Promise((r) => setTimeout(r, 25));
-  }
-}
-const latest = async (filter) => (await log(filter)).entries[0];
 
 test("every request is in the log: who, what, how it went and whom it asked", async () => {
   await call(priya, "next_bus", { stop_code: "09048", service: "36" });
@@ -483,13 +581,12 @@ test("a removed friend is out at once and stays out", async () => {
   assert.equal((await token({ grant_type: "refresh_token", refresh_token: priyaTokens.refresh_token, client_id: CLAUDE })).status, 400);
   assert.equal((await submit(await openPage(), { code: spare })).status, 403);
   assert.equal(codeIn(await writes(PRIYA, "/code")), undefined);
-  assert.equal((await taps(PRIYA, "ask2")).filter((m) => m.chat_id === OWNER.id).length, 0, "can't ask again the same day");
+  assert.match(await guessed(PRIYA, PASSWORD), /can't join/, "the password doesn't bring them back");
 });
 
 test("no handle, groups, /tell and /leave", async () => {
   assert.equal((await writes(NOHANDLE, "/start", { id: -5, type: "group" })).length, 0);
-  assert.match((await taps(NOHANDLE, "ask2")).find((m) => m.chat_id === 100).text, /^Sam Tan \(no handle\)\nTelegram ID 300/, "odd characters are taken out of names");
-  await taps(OWNER, "in:300");
+  assert.match((await writes(NOHANDLE, PASSWORD)).find((m) => m.chat_id === 100).text, /Sam Tan \(no handle\)\nTelegram ID 300/, "odd characters are taken out of names");
   assert.ok((await writes(OWNER, "/tell 300 please slow down")).some((m) => m.chat_id === 300 && m.text === "Owner says: please slow down"));
   assert.ok(!(await writes(NOHANDLE, "/tell 100 hi")).some((m) => m.chat_id === 100));
   assert.match((await writes(NOHANDLE, "/leave"))[0].text, /deleted/);
@@ -533,7 +630,6 @@ test("an update keeps the owner, people and sign-ins, and tells people before it
     mf = start(KEYS, place);
     const mine = await signIn(codeIn(await writes(OWNER, `/start ${derive("owner")}`)));
     await writes(PRIYA, "/start");
-    await taps(PRIYA, "ask2");
     const theirs = await signIn(codeIn(await taps(OWNER, "in:200")));
     await log();
     // Back to how the first version stored things

@@ -182,6 +182,21 @@ const HIDDEN = "[hidden]";
 const readable = (text: string) => text.replace(/[\p{C}\p{Zl}\p{Zp}\s]+/gu, " ").trim();
 const cap = (text: string, most: number) => (text.length > most ? `${text.slice(0, most)}… (${text.length} letters)` : text);
 
+/** Every way a password could stand in a text: between spaces, quotes or signs, with or without a full stop after it. */
+function candidates(text: string): Set<string> {
+  const found = new Set<string>();
+  for (const piece of [...text.split(/\s+/), ...text.split(/[\s"'{}[\]()<>:=,;/\\|]+/)]) {
+    for (let start = 0; start < 4; start++) {
+      for (let end = 0; end < 4; end++) {
+        found.add(piece.slice(start, piece.length - end));
+        if (!/[^\p{L}\p{N}]/u.test(piece.at(-1 - end) ?? "a")) break; // only signs are peeled off, not letters
+      }
+      if (!/[^\p{L}\p{N}]/u.test(piece[start] ?? "a")) break;
+    }
+  }
+  return found;
+}
+
 export class Log {
   private secrets: Promise<string[]> | null = null;
   private armed = false;
@@ -190,6 +205,7 @@ export class Log {
     private storage: DurableObjectStorage,
     private env: Secrets,
     private isCode: (text: string) => Promise<boolean>,
+    private isPassword: (word: string) => Promise<boolean>,
   ) {}
   private rows = <T>(text: string, ...values: (string | number | null)[]) => this.storage.sql.exec(text, ...values).toArray() as T[];
 
@@ -202,6 +218,9 @@ export class Log {
     // A connect code typed with a space, or none, looks like two ordinary words: ask whether it is one.
     for (const [, maybe] of out.matchAll(/(?<![a-z0-9])(?=([a-z0-9]{5}[^a-z0-9]?[a-z0-9]{5})(?![a-z0-9]))/gi)) {
       if (await this.isCode(maybe)) out = out.replaceAll(maybe, HIDDEN);
+    }
+    for (const word of candidates(out)) {
+      if (await this.isPassword(word)) out = out.replaceAll(word, HIDDEN);
     }
     return cap(out, most);
   }

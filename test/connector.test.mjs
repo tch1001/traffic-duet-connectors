@@ -51,6 +51,7 @@ let tableMode = "ok";
 function fakeLta(url, request) {
   const path = url.pathname.replace("/ltaodataservice", "");
   if (path === "/TrainServiceAlerts") return ltaMode === "down" ? new MfResponse("oops", { status: 500 }) : MfResponse.json({ value: trains });
+  if (path === "/TrafficIncidents") return MfResponse.json({ value: [{ Type: "Accident", Latitude: 1.305, Longitude: 103.8318, Message: "Accident on Sample Rd." }] });
   if (path === "/v2/FacilitiesMaintenance") return MfResponse.json({ value: [{ Line: "NEL", StationCode: "NE12", StationName: "Serangoon", LiftID: "B1L01", LiftDesc: "EXIT B STREET LEVEL - CONCOURSE" }] });
   const table = { "/ltaodataservice/BusRoutes": ROUTES, "/ltaodataservice/BusServices": SERVICES }[url.pathname];
   if (table) {
@@ -110,7 +111,7 @@ const ride = (type, name, nameShort, headsign, from, to, stopCount) => ({
 });
 const SOON = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10); // Google knows public transport 100 days ahead
 const SOON_SAID = new Date(SOON).toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" }).replace(",", "");
-const BY_TRAIN = { distanceMeters: 10900, duration: "2040s", legs: [{ steps: [
+const BY_TRAIN = { distanceMeters: 10900, duration: "2040s", legs: [{ startLocation: { latLng: { latitude: 1.2838999, longitude: 103.8591 } }, endLocation: { latLng: { latitude: 1.404, longitude: 103.79 } }, steps: [
   walk(20, 20, "Head north"), walk(100, 100, "Take entrance A\nTake the stairs"),
   ride("SUBWAY", "Sample Line", "SL", "North End", ["Bayfront", `${SOON}T01:02:53Z`], ["Middle", `${SOON}T01:12:00Z`], 6),
   walk(60, 60, "Take exit 1"),
@@ -441,15 +442,15 @@ test("bus times, advice and stop search", async () => {
 
 test("friends have Google Maps from the start, until the owner turns it off", async () => {
   const names = async (c) => (await c.listTools()).tools.map((t) => t.name);
-  assert.deepEqual(await names(owner), ["next_bus", "find_bus_stops", "bus_info", "train_status", "compute_routes", "search_places", "search_along_route", "connector_logs"]);
-  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "bus_info", "train_status", "compute_routes", "search_places", "search_along_route"]);
+  assert.deepEqual(await names(owner), ["next_bus", "find_bus_stops", "bus_info", "train_status", "nearby_transport", "compute_routes", "search_places", "search_along_route", "connector_logs"]);
+  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "bus_info", "train_status", "nearby_transport", "compute_routes", "search_places", "search_along_route"]);
   const args = { origin: { address: "Secret Place" }, destination: { address: "Bayfront" } };
   assert.match((await call(owner, "compute_routes", args)).content[0].text, /by public transport/);
   assert.match((await call(owner, "search_places", { q: "x" })).content[0].text, /sample places/);
   assert.deepEqual(google.at(-1).body.params, { name: "search_places", arguments: { q: "x" } });
   assert.equal(google.at(-1).key, KEYS.GOOGLE_MAPS_API_KEY);
   await taps(OWNER, "maps:200"); // off
-  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "bus_info", "train_status"]);
+  assert.deepEqual(await names(priya), ["next_bus", "find_bus_stops", "bus_info", "train_status", "nearby_transport"]);
   const n = google.length;
   assert.match((await call(priya, "compute_routes", args)).content[0].text, /not turned on for you/);
   await assert.rejects(call(owner, "made_up_tool", {}), /no such tool/);
@@ -561,6 +562,15 @@ test("bus routes load by themselves in the background, and answer where a bus go
   assert.equal((await latest({ person: 100, action: "bus_info" })).kind, "tool");
 });
 
+test("trains and nearby places are answered from inside the database, and logged with what LTA said", async () => {
+  assert.match((await call(owner, "train_status", {})).content[0].text, /^No disruption reported on any train line\.\nLifts under maintenance: Serangoon \(NE12\)/);
+  const near = await call(owner, "nearby_transport", { stop_code: "09048", kinds: ["road_incidents"] });
+  assert.match(near.content[0].text, /^Near Aft Orchard Fire Stn \(09048\)[\s\S]*- Accident on Sample Rd\. \(111 m away\)/);
+  assert.equal(near.structuredContent.road_incidents[0].metres_away, 111);
+  const e = await latest({ person: 100, action: "nearby_transport" });
+  assert.match(`${e.outcome} ${e.upstream}`, /^ok lta TrafficIncidents 200/);
+});
+
 test("the self-check runs a tool only for someone with the bot's secret", async () => {
   const good = await (await hook({ setup: true, try: "find_bus_stops", args: { text: "Bayfront" } })).json();
   assert.match(good.text, /03509/);
@@ -581,6 +591,7 @@ test("directions give every step, by public transport, on foot and by car", asyn
     "4. Bus 36: board at Opp Middle Stn at 09:20, get off at Zoo at 09:33 (1 stop, 13 min)\n" +
     "5. Walk 1 min (60 m)",
     "The times in the steps are Google's. For live times of a bus, call next_bus; find_bus_stops has the stop numbers.",
+    "Positions, for nearby_transport and find_bus_stops: start 1.2839, 103.8591; end 1.404, 103.79.",
     "Map: https://www.google.com/maps/dir/?api=1&origin=Bayfront&origin_place_id=id-8&destination=Zoo&destination_place_id=id-3&travelmode=transit\nSource: Google Maps.",
   ].join("\n\n"));
   const { steps, minutes } = r.structuredContent.routes[0];

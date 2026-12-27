@@ -47,6 +47,12 @@ a time, and keeps the old one if that fails. Times after midnight count as the e
 (`src/trains.ts`). LTA has no live train times. Station names come from `src/stations.ts`, made from LTA's own list, and a crowding
 figure that LTA has stopped renewing is left out.
 
+## Nearby
+
+`nearby_transport` gives what LTA knows around a station, a stop or a position: free car park lots, taxis for hire, taxi stands,
+bicycle parking, road incidents and flood alerts (`src/nearby.ts`). Each feed is kept in memory for about as long as LTA takes to
+renew it (`src/feeds.ts`), so many questions cost few requests.
+
 ## Finding the way
 
 Ask Claude something like "how do I get from Bayfront MRT to the Singapore Zoo tomorrow at 9?". `compute_routes` answers with

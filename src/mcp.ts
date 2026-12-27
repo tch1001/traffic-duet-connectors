@@ -7,19 +7,20 @@ import { label, say } from "./bot";
 import { directions, ROUTE_TOOL } from "./route";
 import { LINE_TOOL } from "./lines";
 import { TRAIN_TOOL } from "./trains";
+import { NEARBY_TOOL } from "./nearby";
 import { LOG_DAYS, type Trace } from "./log";
 import type { Env } from "./index";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const LICENCE =
-  "Bus data: contains information from LTA DataMall Bus Arrival, Bus Stops, Bus Services, Bus Routes, Train Service Alerts, Station Crowd Density and Facilities Maintenance, accessed when each answer is made, available under the " +
+  "Bus data: contains information from LTA DataMall Bus Arrival, Bus Stops, Bus Services, Bus Routes, Train Service Alerts, Station Crowd Density, Facilities Maintenance, GTFS Schedule (Train), Carpark Availability, Taxi Availability, Taxi Stands, Bicycle Parking, Traffic Incidents and Flood Alerts, accessed when each answer is made, available under the " +
   "terms of the Singapore Open Data Licence version 1.0 (https://data.gov.sg/open-data-licence).";
 const INSTRUCTIONS =
-  "Live public bus arrivals in Singapore, from LTA DataMall. For 'when is my bus' or 'do I need to rush', call next_bus with the " +
+  "Getting around Singapore: live buses, routes, trains, parking and traffic, from LTA DataMall. For 'when is my bus' or 'do I need to rush', call next_bus with the " +
   "5-digit stop number, the service and how many minutes they walk to the stop, then say its summary. If you don't know their " +
   "stop, use find_bus_stops and check with them, since each side of the road has its own stop. Times change by the minute, so " +
   "call again each time instead of reusing an answer. For where a bus goes, its first and last bus, or direct buses between two " +
-  "stops, call bus_info. The bus tools don't cover campus or private shuttles. For train disruptions, crowded stations and lifts, call train_status. If Google Maps " +
+  "stops, call bus_info. The bus tools don't cover campus or private shuttles. For train disruptions, crowded stations and lifts, call train_status. For car parks, taxis, bicycle parking, road incidents and floods, call nearby_transport. If Google Maps " +
   "tools are listed, use them for places, routes and walking times: they give no live bus arrivals, and the key allows few " +
   "requests a day. For 'how do I get there', call compute_routes and tell them its steps: where to walk, which train or bus to take " +
   `and in which direction, and where to get off. ${LICENCE}`;
@@ -64,8 +65,9 @@ const BUS_TOOLS = [
   },
   LINE_TOOL,
   TRAIN_TOOL,
+  NEARBY_TOOL,
 ];
-const INSIDE = [LINE_TOOL.name, TRAIN_TOOL.name]; // answered by the database, which has the processor time
+const INSIDE = [LINE_TOOL.name, TRAIN_TOOL.name, NEARBY_TOOL.name]; // answered by the database, which has the processor time
 
 // Only the owner sees this one, and only the owner can call it.
 const LOG_TOOL = {
@@ -281,7 +283,7 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
     return reply({
       protocolVersion: VERSIONS.includes(wanted) ? wanted : VERSIONS[0],
       capabilities: { tools: {} },
-      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.5.0" },
+      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.6.0" },
       instructions: INSTRUCTIONS,
     });
   }

@@ -54,6 +54,13 @@ function findStation(text: string): { name: string; codes: string[] } {
   return { name, codes: STATIONS.filter((s) => s[1] === name).map((s) => s[0]) };
 }
 
+/** Where a station is. One with several lines has several positions, close together. */
+export function stationPlace(text: string): { name: string; lat: number; lng: number } {
+  const { name, codes } = findStation(text);
+  const [, , lat, lng] = STATIONS.find(([code]) => code === codes[0])!;
+  return { name: `${name} station`, lat, lng };
+}
+
 // ---- disruptions
 
 export interface Alert {

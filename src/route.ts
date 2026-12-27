@@ -8,7 +8,7 @@ import type { Ask, Extra, Extras } from "./trip";
 const ROUTES = "https://routes.googleapis.com/directions/v2:computeRoutes";
 const STEP = "routes.legs.steps.";
 const WANTED = [
-  "geocodingResults", "routes.duration", "routes.distanceMeters", "routes.warnings",
+  "geocodingResults", "routes.legs.startLocation", "routes.legs.endLocation", "routes.duration", "routes.distanceMeters", "routes.warnings",
   `${STEP}travelMode`, `${STEP}distanceMeters`, `${STEP}staticDuration`, `${STEP}navigationInstruction.instructions`,
   `${STEP}transitDetails.stopDetails`, `${STEP}transitDetails.localizedValues`, `${STEP}transitDetails.headsign`, `${STEP}transitDetails.stopCount`,
   `${STEP}transitDetails.transitLine.name`, `${STEP}transitDetails.transitLine.nameShort`, `${STEP}transitDetails.transitLine.vehicle`,
@@ -335,13 +335,18 @@ export async function directions(key: string, trace: Trace, args: any, more?: (a
       data: { minutes: minutes(total), metres: route.distanceMeters ?? 0, leave: `${now.day(begin)} ${now.time(begin)}`, arrive: `${now.day(end)} ${now.time(end)}`, time_zone: now.zone, ...(missing >= 60 ? { allow_extra_minutes: minutes(missing) } : {}), steps: all.slice(0, MOST_STEPS).map(({ short: _, ...step }) => step) },
     };
   });
+  const legs = routes[0].legs ?? [];
+  const ends = [legs[0]?.startLocation?.latLng, legs.at(-1)?.endLocation?.latLng]
+    .filter((p) => p?.latitude !== undefined && p?.longitude !== undefined)
+    .map((p) => ({ latitude: Math.round(p.latitude * 1e5) / 1e5, longitude: Math.round(p.longitude * 1e5) / 1e5 }));
   const text = [
     `${from.name} to ${to.name} by ${MODES[mode]}`,
     ...(extras.alerts.length ? [`TRAIN ALERT on a line used here. ${extras.alerts.join("\n")}\nGoogle may not know about this, so think about another way.`] : []),
     ...told.map((t, i) => (told.length > 1 ? `Way ${i + 1}: ${t.text}` : t.text)),
     ...(unsure.length ? [`Google was not sure which place is meant by ${unsure.map((n) => `"${n}"`).join(" and ")}, so check it on the map.`] : []),
     ...(mode === "TRANSIT" ? [[...extras.problems, `The times in the steps are Google's. For live times of a bus, call next_bus${buses.some(({ step }) => step.stop_code) ? " with its stop number" : "; find_bus_stops has the stop numbers"}.`].join(" ")] : []),
+    ...(ends.length === 2 ? [`Positions, for nearby_transport and find_bus_stops: start ${ends[0].latitude}, ${ends[0].longitude}; end ${ends[1].latitude}, ${ends[1].longitude}.`] : []),
     `Map: ${map}\nSource: Google Maps.`,
   ].join("\n\n");
-  return { text, data: { from: from.name, to: to.name, by: MODES[mode], ...(extras.alerts.length ? { train_alerts: extras.alerts } : {}), routes: told.map((t) => t.data), map, source: "Google Maps" } as Record<string, unknown>, mode };
+  return { text, data: { from: from.name, to: to.name, by: MODES[mode], ...(extras.alerts.length ? { train_alerts: extras.alerts } : {}), ...(ends.length === 2 ? { start: ends[0], end: ends[1] } : {}), routes: told.map((t) => t.data), map, source: "Google Maps" } as Record<string, unknown>, mode };
 }

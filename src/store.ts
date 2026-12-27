@@ -7,6 +7,7 @@ import { Door, DOOR_TABLES } from "./door";
 import { Feeds } from "./feeds";
 import { LINE_TABLES, Lines } from "./lines";
 import { Log, LOG_TABLES, sgStamp, Trace, type End, type Filter, type Start } from "./log";
+import { nearby } from "./nearby";
 import { trainStatus } from "./trains";
 import { type Ask, type Extras, tripExtras } from "./trip";
 
@@ -116,6 +117,11 @@ export class Store extends DurableObject {
     const trace = new Trace(null);
     try {
       if (tool === "train_status") return { ...(await trainStatus(this.feeds, trace, args)), problem: null, made: trace.made };
+      if (tool === "nearby_transport") {
+        if (args.stop_code) await this.needStops(trace);
+        const stop = (code: string) => this.one(["SELECT name, lat, lng FROM stops WHERE code = ?", code]).rows[0] as { name: string; lat: number; lng: number } | undefined;
+        return { ...(await nearby(this.feeds, trace, args, stop)), problem: null, made: trace.made };
+      }
       if (tool !== "bus_info") throw new Error(`no tool ${tool}`);
       await this.needStops(trace);
       return { ...this.lines.info(args), problem: null, made: trace.made };

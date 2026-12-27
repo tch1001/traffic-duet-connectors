@@ -318,7 +318,7 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
     return reply({
       protocolVersion: VERSIONS.includes(wanted) ? wanted : VERSIONS[0],
       capabilities: { tools: {} },
-      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.7.0" },
+      serverInfo: { name: "sg-transport", title: "Singapore buses and maps", version: "2.7.1" },
       instructions: instructions(!!env.GOOGLE_MAPS_API_KEY && !!(await getPerson(env.DB, person))?.maps),
     });
   }

@@ -7,7 +7,7 @@ const ABILITIES: { what: string; ask: string; tools: string; maps?: true }[] = [
   { what: "Train disruptions, crowded stations, lifts under maintenance", ask: "Is the Circle Line running? Is Bayfront crowded?", tools: "train_status" },
   { what: "Free car park lots, taxis, taxi stands, bicycle parking, road incidents, floods", ask: "Is there parking near Orchard station?", tools: "nearby_transport" },
   { what: "Places, opening hours, weather, places along a drive", ask: "Find a supermarket near Bayfront that is open now.", tools: "Google Maps tools", maps: true },
-  { what: "Where you are, live as you walk, if you share it with the Telegram bot", ask: "Where am I? Tell me when to turn.", tools: "my_location" },
+  { what: "Where you are, live as you walk, if you share it with the Telegram bot", ask: "Where am I, and where do I turn next?", tools: "my_location" },
   { what: "Ending your live location from Claude", ask: "Stop sharing my location.", tools: "stop_live_location" },
 ];
 export const abilities = (maps: boolean, tools: boolean) =>
